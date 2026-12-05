@@ -101,9 +101,10 @@ func cvDeriveDirAParams(cfg Config) (cvScalarParams, CVDirAKappaReport, error) {
 	oldCount := len(c.OldCommittee)
 	newCount := len(c.NewCommittee)
 	poolSize := oldCount - c.OldFaults
-	apdbLockThreshold := 2*c.OldFaults + 1
-	if apdbLockThreshold > oldCount {
-		return cvScalarParams{}, CVDirAKappaReport{}, fmt.Errorf("Direction A APDB lock threshold exceeds old committee")
+	// Component APDB locks require 2*q_lock - n_o >= f_o + 1 for root uniqueness across n_o = 3f_o + 2 (e.g., n=128, 512).
+	apdbLockThreshold := poolSize
+	if 2*apdbLockThreshold-oldCount < c.OldFaults+1 || apdbLockThreshold > oldCount {
+		return cvScalarParams{}, CVDirAKappaReport{}, fmt.Errorf("Direction A APDB lock threshold fails quorum intersection")
 	}
 	if newCount-c.NewFaults <= 0 {
 		return cvScalarParams{}, CVDirAKappaReport{}, fmt.Errorf("invalid Direction A new-committee threshold")

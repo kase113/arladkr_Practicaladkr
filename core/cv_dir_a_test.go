@@ -793,3 +793,37 @@ func TestRunCVEpochDirectionAScalarSevenNodeWithByzantineFaults(t *testing.T) {
 	t.Logf("dir_a_7node_byz selected=%v fallback=%d leaf_bytes=%d",
 		ref.SampledSet, ref.CVAPVSSFallbackCount, ref.CVAPVSSLeafWireBytes)
 }
+
+func TestCVDirAParamsQuorumIntersectionAtNonTightCommittees(t *testing.T) {
+	for _, n := range []int{4, 5, 7, 8, 64, 128, 256, 512, 1024} {
+		f := (n - 1) / 3
+		oldC := make([]int, n)
+		newC := make([]int, n)
+		for i := 0; i < n; i++ {
+			oldC[i] = i
+			newC[i] = n + i
+		}
+		cfg := NormalizeConfig(Config{
+			SID: fmt.Sprintf("dira-quorum-n%d", n), Epoch: 1,
+			OldCommittee: oldC, NewCommittee: newC,
+			FOld: f, FNew: f, OldFaults: f, NewFaults: f,
+			CVSamplingFailureTarget: "smoke",
+			CVProtocolMode:          CVProtocolModeDirectionA,
+		})
+		params, _, err := cvDeriveDirAParams(cfg)
+		if err != nil {
+			t.Fatalf("n=%d f=%d err=%v", n, f, err)
+		}
+		if params.apdbLockThreshold != n-f {
+			t.Fatalf("n=%d apdbLockThreshold=%d want %d", n, params.apdbLockThreshold, n-f)
+		}
+		if 2*params.apdbLockThreshold-n < f+1 {
+			t.Fatalf("n=%d f=%d lacks honest lock intersection: 2*q-n=%d < f+1=%d",
+				n, f, 2*params.apdbLockThreshold-n, f+1)
+		}
+		if params.apdbLockThreshold-f < params.recoveryThreshold {
+			t.Fatalf("n=%d f=%d honest holders=%d < recovery=%d",
+				n, f, params.apdbLockThreshold-f, params.recoveryThreshold)
+		}
+	}
+}

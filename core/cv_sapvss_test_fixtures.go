@@ -32,12 +32,13 @@ func cvBuildReferenceAllACKLeafScalar(
 		return nil, err
 	}
 	offers := make([]*cvReceiverLaneOfferScalar, len(context.NewRoster))
+	witnesses := make([]*cvDealerReceiverWitnessScalar, len(context.NewRoster))
 	acks := make([]*cvACKEvidenceScalar, len(context.NewRoster))
 	for i, receiverID := range context.NewRoster {
 		index := i + 1
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
 		blinding := cvEvaluateScalarPolynomialScalar(blindingCoefficients, index)
-		offers[i], _, err = cvEncryptReceiverLanesScalar(context, dealer, receiverID, index,
+		offers[i], witnesses[i], err = cvEncryptReceiverLanesScalar(context, dealer, receiverID, index,
 			&receivers.encryptionPublicKeys[i], scalar, blinding)
 		if err != nil {
 			return nil, err
@@ -57,7 +58,11 @@ func cvBuildReferenceAllACKLeafScalar(
 			return nil, err
 		}
 	}
-	return cvBuildAllACKLeafScalar(context, dealer, commitments, coreProof, offers, acks, receivers, validators)
+	blindingProof, err := cvProveBlindingScalar(context, dealer, offers, receivers.encryptionPublicKeys, witnesses)
+	if err != nil {
+		return nil, err
+	}
+	return cvBuildAllACKLeafScalar(context, dealer, commitments, coreProof, offers, acks, blindingProof, receivers, validators)
 }
 
 // cvRandomDealerLeaf builds the legacy leaf fixture still used by the

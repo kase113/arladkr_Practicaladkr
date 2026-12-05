@@ -33,7 +33,7 @@ func TestCVLeafScalarCompactACKOwnershipSizeN32(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fullBytes, err := cvLeafWireSizeScalar(context, chunks, 0)
+	b1aBytes, err := cvLeafWireSizeScalar(context, chunks, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,13 +41,12 @@ func TestCVLeafScalarCompactACKOwnershipSizeN32(t *testing.T) {
 	ownershipProofBytes := cvFramedWireSizeScalar(len(cvOwnershipProofWireDomainScalar)) +
 		2*cvPointVectorWireSizeScalar(chunks) + 3*pointBytes +
 		2*cvScalarVectorWireSizeScalar(chunks) + 2*fr.Bytes
-	duplicatedBytes := len(newRoster) * cvFramedWireSizeScalar(ownershipProofBytes)
-	compactBytes := fullBytes - duplicatedBytes
-	if compactBytes <= 0 || duplicatedBytes <= 0 || compactBytes >= fullBytes {
-		t.Fatalf("invalid compact ACK ownership estimate: full=%d compact=%d duplicate=%d", fullBytes, compactBytes, duplicatedBytes)
+	legacyDuplicateBytes := 2 * len(newRoster) * cvFramedWireSizeScalar(ownershipProofBytes)
+	if b1aBytes <= 0 || b1aBytes >= 130000 {
+		t.Fatalf("unexpected B1-a + pi_bl n32 leaf size: %d", b1aBytes)
 	}
-	t.Logf("n32 all-ACK leaf full=%d compact=%d duplicate=%d reduction=%.2f%%",
-		fullBytes, compactBytes, duplicatedBytes, 100*float64(duplicatedBytes)/float64(fullBytes))
+	t.Logf("n32 all-ACK B1-a leaf=%d (removed_duplicate_own=%d, pi_bl=%d)",
+		b1aBytes, legacyDuplicateBytes, cvBlindingProofWireSizeScalar(len(newRoster)))
 }
 
 func (t *cvLaneSendFailureTransport) Send(msg Message) error {
@@ -247,6 +246,25 @@ func TestCVScalarNetworkLeafCompletesWithFNewSilentReceivers(t *testing.T) {
 
 func TestCVLaneNetworkScalarIgnoresLateACKAfterFreeze(t *testing.T) {
 	leaf, context, receivers, validators := cvAllACKLeafScalarFixture(t)
+	lateIndex := len(context.NewRoster)
+	lateID := context.NewRoster[lateIndex-1]
+	var sVal, bVal fr.Element
+	_, _ = sVal.SetRandom()
+	_, _ = bVal.SetRandom()
+	lateOffer, _, err := cvEncryptReceiverLanesScalar(
+		context, leaf.DealerID, lateID, lateIndex, &receivers.encryptionPublicKeys[lateIndex-1], sVal, bVal,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateACK, _, _, err := cvVerifyDecryptAndSignACKScalar(
+		context, leaf.DealerID, lateOffer, &receivers.encryptionPublicKeys[lateIndex-1],
+		receivers.localEncryptionSecrets[lateID], receivers.identityPublicKeys[lateIndex-1],
+		receivers.localIdentitySecrets[lateID],
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pending := &cvPendingLaneACKsScalar{
 		offers: make([]*cvReceiverLaneOfferScalar, len(leaf.Receivers)),
 		acks: map[int]*cvACKEvidenceScalar{
@@ -259,6 +277,7 @@ func TestCVLaneNetworkScalarIgnoresLateACKAfterFreeze(t *testing.T) {
 	for i := range leaf.Receivers {
 		pending.offers[i] = &leaf.Receivers[i].Offer
 	}
+	pending.offers[lateIndex-1] = lateOffer
 	service := &cvAPDBNetworkServiceScalar{
 		cfg: cvAPDBNetworkServiceConfigScalar{
 			LocalNode: leaf.DealerID, NewRoster: append([]int(nil), context.NewRoster...),
@@ -266,8 +285,6 @@ func TestCVLaneNetworkScalarIgnoresLateACKAfterFreeze(t *testing.T) {
 		},
 		pendingLaneACKsScalar: pending,
 	}
-	lateIndex := len(context.NewRoster)
-	lateOffer := pending.offers[lateIndex-1]
 	offerWire, err := cvReceiverLaneOfferScalarCanonicalBytes(
 		context, leaf.DealerID, lateOffer, &receivers.encryptionPublicKeys[lateIndex-1],
 	)
@@ -275,8 +292,8 @@ func TestCVLaneNetworkScalarIgnoresLateACKAfterFreeze(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := &cvLaneACKMessageScalar{
-		DealerID: leaf.DealerID, ReceiverID: context.NewRoster[lateIndex-1], ReceiverIndex: lateIndex,
-		OfferDigest: cvLaneOfferDigestScalar(offerWire), Evidence: *leaf.Receivers[lateIndex-1].ACK,
+		DealerID: leaf.DealerID, ReceiverID: lateID, ReceiverIndex: lateIndex,
+		OfferDigest: cvLaneOfferDigestScalar(offerWire), Evidence: *lateACK,
 	}
 	wire, err := cvLaneACKMessageScalarCanonicalBytes(message, context)
 	if err != nil {
@@ -293,14 +310,29 @@ func TestCVLaneNetworkScalarIgnoresLateACKAfterFreeze(t *testing.T) {
 
 func TestCVLaneACKMessageScalarStrictCodecAndBinding(t *testing.T) {
 	leaf, context, receivers, _ := cvAllACKLeafScalarFixture(t)
-	offer := &leaf.Receivers[0].Offer
+	var sVal, bVal fr.Element
+	_, _ = sVal.SetRandom()
+	_, _ = bVal.SetRandom()
+	rid := context.NewRoster[0]
+	offer, _, err := cvEncryptReceiverLanesScalar(context, leaf.DealerID, rid, 1, &receivers.encryptionPublicKeys[0], sVal, bVal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, _, _, err := cvVerifyDecryptAndSignACKScalar(
+		context, leaf.DealerID, offer, &receivers.encryptionPublicKeys[0],
+		receivers.localEncryptionSecrets[rid], receivers.identityPublicKeys[0],
+		receivers.localIdentitySecrets[rid],
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	offerWire, err := cvReceiverLaneOfferScalarCanonicalBytes(context, leaf.DealerID, offer, &receivers.encryptionPublicKeys[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	message := &cvLaneACKMessageScalar{
 		DealerID: leaf.DealerID, ReceiverID: offer.ReceiverID, ReceiverIndex: offer.ReceiverIndex,
-		OfferDigest: cvLaneOfferDigestScalar(offerWire), Evidence: *leaf.Receivers[0].ACK,
+		OfferDigest: cvLaneOfferDigestScalar(offerWire), Evidence: *ack,
 	}
 	wire, err := cvLaneACKMessageScalarCanonicalBytes(message, context)
 	if err != nil {

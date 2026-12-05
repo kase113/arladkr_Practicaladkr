@@ -101,11 +101,16 @@ func TestCVACKScalarBindsCiphertextsOwnershipAndIdentityRegistry(t *testing.T) {
 	if err := cvVerifyACKScalar(context, dealer, offer, &encryptionPublic, identityPublic, &badSignature); err == nil {
 		t.Fatal("accepted mutated V2 ACK signature")
 	}
-	badOwnership := *evidence
-	badOwnership.Ownership = cvCloneOwnershipProofScalar(&evidence.Ownership)
-	badOwnership.Ownership.ScalarCoinResponses[0].SetZero()
-	if err := cvVerifyACKScalar(context, dealer, offer, &encryptionPublic, identityPublic, &badOwnership); err == nil {
-		t.Fatal("accepted ACK evidence carrying different ownership proof")
+	badEvaluation := *offer
+	badEvaluation.Evaluation.Add(&badEvaluation.Evaluation, &genG1)
+	if err := cvVerifyACKScalar(context, dealer, &badEvaluation, &encryptionPublic, identityPublic, evidence); err == nil {
+		t.Fatal("accepted ACK after evaluation mutation")
+	}
+	badChunks := *offer
+	badChunks.ScalarChunks = append([]cvElGamalCiphertext(nil), offer.ScalarChunks...)
+	badChunks.ScalarChunks[0].c.Add(&badChunks.ScalarChunks[0].c, &genG1)
+	if err := cvVerifyACKScalar(context, dealer, &badChunks, &encryptionPublic, identityPublic, evidence); err == nil {
+		t.Fatal("accepted ACK after scalar ciphertext mutation")
 	}
 
 	badOffer := *offer

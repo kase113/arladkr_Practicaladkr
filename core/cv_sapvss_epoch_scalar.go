@@ -467,14 +467,12 @@ func cvLeafExperimentMetricsFromWireScalar(
 			continue
 		}
 		ackCount++
-		proofWire, proofErr := cvOwnershipProofScalarCanonicalBytesAfterValidation(
-			&leaf.Receivers[i].ACK.Ownership, context,
-		)
-		if proofErr != nil {
-			return 0, 0, 0, 0, proofErr
-		}
-		proofBytes += len(proofWire)
 	}
+	blindingWire, blindingErr := cvBlindingProofScalarCanonicalBytes(&leaf.BlindingProof, ackCount)
+	if blindingErr != nil {
+		return 0, 0, 0, 0, blindingErr
+	}
+	proofBytes += len(blindingWire)
 	if leaf.Fallback != nil {
 		fallbackCount = len(leaf.Fallback.ReceiverIndices)
 		linkWire, linkErr := cvFallbackLinkProofScalarCanonicalBytesAfterValidation(

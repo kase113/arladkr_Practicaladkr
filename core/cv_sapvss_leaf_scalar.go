@@ -29,6 +29,7 @@ type cvLeafScalar struct {
 	CoreProof              cvCoreProofScalar
 	Receivers              []cvLeafReceiverScalar
 	Partition              cvEvidencePartitionScalar
+	BlindingProof          cvBlindingProofScalar
 	Fallback               *cvFallbackEvidenceScalar
 	DealerSignature        []byte
 	Digest                 []byte
@@ -39,10 +40,10 @@ type cvLeafScalar struct {
 
 func cvBuildAllACKLeafScalar(
 	context *cvLeafContextScalar, dealerID int, commitments []bls12381.G1Affine, coreProof *cvCoreProofScalar,
-	offers []*cvReceiverLaneOfferScalar, acks []*cvACKEvidenceScalar,
+	offers []*cvReceiverLaneOfferScalar, acks []*cvACKEvidenceScalar, blindingProof *cvBlindingProofScalar,
 	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
 ) (*cvLeafScalar, error) {
-	if context == nil || len(offers) != len(context.NewRoster) || len(acks) != len(offers) || coreProof == nil {
+	if context == nil || len(offers) != len(context.NewRoster) || len(acks) != len(offers) || coreProof == nil || blindingProof == nil {
 		return nil, fmt.Errorf("invalid CV V2 all-ACK leaf input")
 	}
 	partition := cvEvidencePartitionScalar{ACKReceiverIndices: make([]int, len(offers))}
@@ -52,27 +53,28 @@ func cvBuildAllACKLeafScalar(
 		}
 		partition.ACKReceiverIndices[i] = i + 1
 	}
-	return cvBuildLeafScalar(context, dealerID, commitments, coreProof, offers, acks, &partition, nil, receivers, validators)
+	return cvBuildLeafScalar(context, dealerID, commitments, coreProof, offers, acks, &partition, blindingProof, nil, receivers, validators)
 }
 
 func cvBuildLeafScalar(
 	context *cvLeafContextScalar, dealerID int, commitments []bls12381.G1Affine, coreProof *cvCoreProofScalar,
 	offers []*cvReceiverLaneOfferScalar, acks []*cvACKEvidenceScalar, partition *cvEvidencePartitionScalar,
-	fallback *cvFallbackEvidenceScalar, receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
+	blindingProof *cvBlindingProofScalar, fallback *cvFallbackEvidenceScalar,
+	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
 ) (*cvLeafScalar, error) {
 	return cvBuildLeafScalarMode(
-		context, dealerID, commitments, coreProof, offers, acks, partition, fallback, receivers, validators, true,
+		context, dealerID, commitments, coreProof, offers, acks, partition, blindingProof, fallback, receivers, validators, true,
 	)
 }
 
 func cvBuildLeafScalarMode(
 	context *cvLeafContextScalar, dealerID int, commitments []bls12381.G1Affine, coreProof *cvCoreProofScalar,
 	offers []*cvReceiverLaneOfferScalar, acks []*cvACKEvidenceScalar, partition *cvEvidencePartitionScalar,
-	fallback *cvFallbackEvidenceScalar, receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
-	validateEvidence bool,
+	blindingProof *cvBlindingProofScalar, fallback *cvFallbackEvidenceScalar,
+	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar, validateEvidence bool,
 ) (*cvLeafScalar, error) {
 	leaf, _, err := cvBuildLeafMaterialScalarMode(
-		context, dealerID, commitments, coreProof, offers, acks, partition, fallback,
+		context, dealerID, commitments, coreProof, offers, acks, partition, blindingProof, fallback,
 		receivers, validators, validateEvidence,
 	)
 	return leaf, err
@@ -81,20 +83,21 @@ func cvBuildLeafScalarMode(
 func cvBuildLeafMaterialAfterValidationScalar(
 	context *cvLeafContextScalar, dealerID int, commitments []bls12381.G1Affine, coreProof *cvCoreProofScalar,
 	offers []*cvReceiverLaneOfferScalar, acks []*cvACKEvidenceScalar, partition *cvEvidencePartitionScalar,
-	fallback *cvFallbackEvidenceScalar, receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
+	blindingProof *cvBlindingProofScalar, fallback *cvFallbackEvidenceScalar,
+	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
 ) (*cvLeafScalar, []byte, error) {
 	return cvBuildLeafMaterialScalarMode(
-		context, dealerID, commitments, coreProof, offers, acks, partition, fallback, receivers, validators, false,
+		context, dealerID, commitments, coreProof, offers, acks, partition, blindingProof, fallback, receivers, validators, false,
 	)
 }
 
 func cvBuildLeafMaterialScalarMode(
 	context *cvLeafContextScalar, dealerID int, commitments []bls12381.G1Affine, coreProof *cvCoreProofScalar,
 	offers []*cvReceiverLaneOfferScalar, acks []*cvACKEvidenceScalar, partition *cvEvidencePartitionScalar,
-	fallback *cvFallbackEvidenceScalar, receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
-	validateEvidence bool,
+	blindingProof *cvBlindingProofScalar, fallback *cvFallbackEvidenceScalar,
+	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar, validateEvidence bool,
 ) (*cvLeafScalar, []byte, error) {
-	if context == nil || coreProof == nil || partition == nil || len(offers) != len(context.NewRoster) || len(acks) != len(offers) {
+	if context == nil || coreProof == nil || partition == nil || blindingProof == nil || len(offers) != len(context.NewRoster) || len(acks) != len(offers) {
 		return nil, nil, fmt.Errorf("invalid CV V2 leaf input")
 	}
 	if err := cvValidateEvidencePartitionScalar(context, partition); err != nil {
@@ -114,15 +117,16 @@ func cvBuildLeafMaterialScalarMode(
 			ACKReceiverIndices:      append([]int(nil), partition.ACKReceiverIndices...),
 			FallbackReceiverIndices: append([]int(nil), partition.FallbackReceiverIndices...),
 		},
+		BlindingProof: cvCloneBlindingProofScalar(blindingProof),
 	}
 	for i := range offers {
 		if offers[i] == nil {
 			return nil, nil, fmt.Errorf("CV V2 leaf is missing receiver offer")
 		}
-		leaf.Receivers[i].Offer = *cvCloneReceiverLaneOfferScalar(offers[i])
+		leaf.Receivers[i].Offer = *cvClonePublicLaneOfferScalar(offers[i])
 		if acks[i] != nil {
 			leaf.Receivers[i].ACK = &cvACKEvidenceScalar{
-				Ownership: cvCloneOwnershipProofScalar(&acks[i].Ownership), Signature: append([]byte(nil), acks[i].Signature...),
+				Signature: append([]byte(nil), acks[i].Signature...),
 			}
 		}
 	}
@@ -605,12 +609,13 @@ func cvVerifyLeafStatementModeScalar(
 			ackReceiverIndices = append(ackReceiverIndices, i)
 		}
 	}
-	if len(ackOffers) != 0 {
-		if err := cvVerifyOwnershipBatchScalar(
-			expectedContext, leaf.DealerID, ackOffers, ackKeys, validatePoints,
-		); err != nil {
-			return err
-		}
+	if len(ackOffers) == 0 {
+		return fmt.Errorf("CV V2 leaf has no ACK receivers")
+	}
+	if err := cvVerifyBlindingModeScalar(
+		expectedContext, leaf.DealerID, ackOffers, ackKeys, &leaf.BlindingProof, validatePoints,
+	); err != nil {
+		return err
 	}
 	for _, i := range ackReceiverIndices {
 		receiver := &leaf.Receivers[i]
@@ -734,11 +739,11 @@ func cvLeafScalarUnsignedCanonicalBytesMode(
 			var offerWire, ackWire []byte
 			var err error
 			if validateEvidence {
-				offerWire, err = cvReceiverLaneOfferScalarCanonicalBytes(
+				offerWire, err = cvPublicACKLaneOfferScalarCanonicalBytes(
 					&leaf.Context, leaf.DealerID, &receiver.Offer, &receivers.encryptionPublicKeys[i],
 				)
 			} else {
-				offerWire, err = cvReceiverLaneOfferScalarCanonicalBytesAfterValidation(
+				offerWire, err = cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(
 					&leaf.Context, leaf.DealerID, &receiver.Offer,
 				)
 			}
@@ -757,6 +762,11 @@ func cvLeafScalarUnsignedCanonicalBytesMode(
 			_ = cvWriteBytes(&wire, ackWire)
 		}
 	}
+	blindingWire, err := cvBlindingProofScalarCanonicalBytes(&leaf.BlindingProof, len(leaf.Partition.ACKReceiverIndices))
+	if err != nil {
+		return nil, err
+	}
+	_ = cvWriteBytes(&wire, blindingWire)
 	if len(fallbackSet) == 0 {
 		if leaf.Fallback != nil {
 			return nil, fmt.Errorf("unexpected CV V2 fallback evidence")
@@ -997,9 +1007,8 @@ func cvDecodeLeafScalarUnsignedSidechannel(
 				offerWire, expectedContext, leaf.DealerID, expectedContext.NewRoster[i], i+1,
 			)
 		} else {
-			offer, err = cvDecodeReceiverLaneOfferBeforeVerificationScalarSidechannel(
+			offer, err = cvDecodePublicACKLaneOfferScalarSidechannel(
 				offerWire, side, expectedContext, leaf.DealerID, expectedContext.NewRoster[i], i+1,
-				&receivers.encryptionPublicKeys[i],
 			)
 		}
 		if err != nil {
@@ -1018,6 +1027,15 @@ func cvDecodeLeafScalarUnsignedSidechannel(
 			leaf.Receivers[i].ACK = ack
 		}
 	}
+	blindingWire, err := r.bytes(cvMaxLeafProofWireBytes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid CV V2 blinding proof framing")
+	}
+	blindingProof, err := cvDecodeBlindingProofScalar(blindingWire, len(partition.ACKReceiverIndices))
+	if err != nil {
+		return nil, err
+	}
+	leaf.BlindingProof = *blindingProof
 	fallbackWire, err := r.bytes(cvMaxLeafProofWireBytes)
 	if err != nil {
 		return nil, fmt.Errorf("invalid CV V2 fallback evidence framing")
@@ -1100,4 +1118,17 @@ func cvCloneReceiverLaneOfferScalar(offer *cvReceiverLaneOfferScalar) *cvReceive
 	cloned.Blinding = offer.Blinding
 	cloned.Ownership = cvCloneOwnershipProofScalar(&offer.Ownership)
 	return &cloned
+}
+
+func cvClonePublicLaneOfferScalar(offer *cvReceiverLaneOfferScalar) *cvReceiverLaneOfferScalar {
+	if offer == nil {
+		return nil
+	}
+	return &cvReceiverLaneOfferScalar{
+		ReceiverID:    offer.ReceiverID,
+		ReceiverIndex: offer.ReceiverIndex,
+		Evaluation:    offer.Evaluation,
+		ScalarChunks:  append([]cvElGamalCiphertext(nil), offer.ScalarChunks...),
+		Blinding:      offer.Blinding,
+	}
 }

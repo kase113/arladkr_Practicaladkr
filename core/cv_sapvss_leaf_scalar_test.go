@@ -67,12 +67,13 @@ func cvAllACKLeafScalarFixture(
 		t.Fatal(err)
 	}
 	offers := make([]*cvReceiverLaneOfferScalar, len(cfg.NewCommittee))
+	witnesses := make([]*cvDealerReceiverWitnessScalar, len(cfg.NewCommittee))
 	acks := make([]*cvACKEvidenceScalar, len(cfg.NewCommittee))
 	for i, receiverID := range cfg.NewCommittee {
 		index := i + 1
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
 		blinding := cvEvaluateScalarPolynomialScalar(blindingCoefficients, index)
-		offers[i], _, err = cvEncryptReceiverLanesScalar(
+		offers[i], witnesses[i], err = cvEncryptReceiverLanesScalar(
 			context, dealer, receiverID, index, &receivers.encryptionPublicKeys[i], scalar, blinding,
 		)
 		if err != nil {
@@ -87,8 +88,12 @@ func cvAllACKLeafScalarFixture(
 			t.Fatal(err)
 		}
 	}
+	blindingProof, err := cvProveBlindingScalar(context, dealer, offers, receivers.encryptionPublicKeys, witnesses)
+	if err != nil {
+		t.Fatal(err)
+	}
 	leaf, err := cvBuildAllACKLeafScalar(
-		context, dealer, commitments, coreProof, offers, acks, receivers, validators,
+		context, dealer, commitments, coreProof, offers, acks, blindingProof, receivers, validators,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -157,8 +162,15 @@ func TestCVOwnershipBatchScalarMatchesExactAndRejectsMutations(t *testing.T) {
 	leaf, context, receivers, _ := cvAllACKLeafScalarFixture(t)
 	offers := make([]*cvReceiverLaneOfferScalar, len(leaf.Receivers))
 	keys := append([]bls12381.G1Affine(nil), receivers.encryptionPublicKeys...)
-	for i := range leaf.Receivers {
-		offers[i] = &leaf.Receivers[i].Offer
+	for i, rid := range context.NewRoster {
+		var s, b fr.Element
+		_, _ = s.SetRandom()
+		_, _ = b.SetRandom()
+		var err error
+		offers[i], _, err = cvEncryptReceiverLanesScalar(context, leaf.DealerID, rid, i+1, &keys[i], s, b)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := cvVerifyOwnershipScalar(context, leaf.DealerID, offers[i], &keys[i]); err != nil {
 			t.Fatalf("exact ownership verification receiver %d: %v", i+1, err)
 		}
@@ -234,12 +246,19 @@ func TestCVAllACKLeafScalarRejectsCryptographicMutations(t *testing.T) {
 	badACK.Receivers = append([]cvLeafReceiverScalar(nil), leaf.Receivers...)
 	badACK.Receivers[0] = leaf.Receivers[0]
 	badACK.Receivers[0].ACK = &cvACKEvidenceScalar{
-		Ownership: cvCloneOwnershipProofScalar(&leaf.Receivers[0].ACK.Ownership),
 		Signature: append([]byte(nil), leaf.Receivers[0].ACK.Signature...),
 	}
 	badACK.Receivers[0].ACK.Signature[0] ^= 1
 	if err := cvVerifyAPVSSScalar(&badACK, context, receivers, validators); err == nil {
 		t.Fatal("accepted V2 leaf with mutated ACK")
+	}
+
+	badBlinding := *leaf
+	badBlinding.BlindingProof = cvCloneBlindingProofScalar(&leaf.BlindingProof)
+	one := fr.One()
+	badBlinding.BlindingProof.BlindingShareResponses[0].Add(&badBlinding.BlindingProof.BlindingShareResponses[0], &one)
+	if err := cvVerifyAPVSSScalar(&badBlinding, context, receivers, validators); err == nil {
+		t.Fatal("accepted V2 leaf with mutated blinding proof")
 	}
 
 	badDealer := *leaf
@@ -260,16 +279,11 @@ func TestCVAllACKLeafScalarRejectsCryptographicMutations(t *testing.T) {
 func TestCVLeafScalarDecodedPathRejectsResignedOwnershipMutation(t *testing.T) {
 	leaf, context, receivers, validators := cvAllACKLeafScalarFixture(t)
 	mutated := *leaf
-	mutated.Receivers = append([]cvLeafReceiverScalar(nil), leaf.Receivers...)
-	mutated.Receivers[0] = leaf.Receivers[0]
-	mutated.Receivers[0].Offer = *cvCloneReceiverLaneOfferScalar(&leaf.Receivers[0].Offer)
-	mutated.Receivers[0].Offer.Ownership.ScalarCipherCommitments[0].Add(
-		&mutated.Receivers[0].Offer.Ownership.ScalarCipherCommitments[0], &genG1,
+	mutated.BlindingProof = cvCloneBlindingProofScalar(&leaf.BlindingProof)
+	one := fr.One()
+	mutated.BlindingProof.BlindingShareResponses[0].Add(
+		&mutated.BlindingProof.BlindingShareResponses[0], &one,
 	)
-	mutated.Receivers[0].ACK = &cvACKEvidenceScalar{
-		Ownership: cvCloneOwnershipProofScalar(&mutated.Receivers[0].Offer.Ownership),
-		Signature: append([]byte(nil), leaf.Receivers[0].ACK.Signature...),
-	}
 	unsigned, err := cvLeafScalarUnsignedCanonicalBytesAfterValidation(&mutated, receivers)
 	if err != nil {
 		t.Fatal(err)
@@ -316,9 +330,13 @@ func TestCVLeafScalarMixedACKFallbackBuildVerifyAndCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Receivers[fallbackIndex-1].ACK != nil ||
-		len(decoded.Receivers[fallbackIndex-1].Offer.Ownership.ScalarCoinResponses) != 0 {
-		t.Fatal("fallback receiver wire retained redundant ownership/ACK evidence")
+	for i := range decoded.Receivers {
+		if len(decoded.Receivers[i].Offer.Ownership.ScalarCoinResponses) != 0 {
+			t.Fatalf("decoded receiver %d wire retained redundant ownership proof", i+1)
+		}
+	}
+	if decoded.Receivers[fallbackIndex-1].ACK != nil {
+		t.Fatal("fallback receiver wire retained ACK evidence")
 	}
 	bad := *mixed
 	badFallback := *mixed.Fallback
@@ -360,58 +378,41 @@ func TestCVLeafScalarTransportCompressionUsesRealCanonicalLeaf(t *testing.T) {
 		len(payload), len(legacy), len(transport), 100*float64(len(legacy)-len(transport))/float64(len(legacy)), context.SID)
 }
 
-func TestCVLeafScalarTransportCompressionAbsorbsDuplicateACKOwnership(t *testing.T) {
+func TestCVLeafScalarB1aCompactWireEliminatesPublicOwnership(t *testing.T) {
 	leaf, context, receivers, validators := cvAllACKLeafScalarFixture(t)
-	var unique, duplicated bytes.Buffer
-	for i := range leaf.Receivers {
-		ack := leaf.Receivers[i].ACK
-		if ack == nil {
-			t.Fatal("all-ACK fixture contains fallback receiver")
-		}
-		proof, err := cvOwnershipProofScalarCanonicalBytesAfterValidation(&ack.Ownership, context)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = cvWriteBytes(&unique, proof)
-		_ = cvWriteBytes(&duplicated, proof)
-		_ = cvWriteBytes(&duplicated, proof)
-	}
-	compressedSize := func(input []byte, level int) int {
-		var output bytes.Buffer
-		writer, err := flate.NewWriter(&output, level)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := writer.Write(input); err != nil {
-			t.Fatal(err)
-		}
-		if err := writer.Close(); err != nil {
-			t.Fatal(err)
-		}
-		return output.Len()
-	}
-	uniqueCompressed := compressedSize(unique.Bytes(), flate.DefaultCompression)
-	duplicatedCompressed := compressedSize(duplicated.Bytes(), flate.DefaultCompression)
-	duplicateRaw := duplicated.Len() - unique.Len()
-	duplicateCompressed := duplicatedCompressed - uniqueCompressed
-	t.Logf("ACK ownership duplicate raw=%d compressed_increment=%d absorption=%.2f%%",
-		duplicateRaw, duplicateCompressed,
-		100*(1-float64(duplicateCompressed)/float64(duplicateRaw)))
-	if duplicateCompressed*20 >= duplicateRaw {
-		t.Fatalf("DEFLATE retained at least 5%% of duplicate ownership bytes: raw=%d compressed=%d",
-			duplicateRaw, duplicateCompressed)
-	}
 	payload, err := cvLeafScalarCanonicalBytesAfterValidation(leaf, receivers, validators)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaultSize := compressedSize(payload, flate.DefaultCompression)
-	bestSize := compressedSize(payload, flate.BestCompression)
-	t.Logf("canonical leaf DEFLATE default=%d best=%d incremental_reduction=%.3f%%",
-		defaultSize, bestSize, 100*float64(defaultSize-bestSize)/float64(defaultSize))
-	if bestSize > defaultSize {
-		t.Fatalf("best DEFLATE unexpectedly larger than default: default=%d best=%d", defaultSize, bestSize)
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		t.Fatal(err)
 	}
+	wantWireBytes, err := cvLeafWireSizeScalar(context, chunks, 0)
+	if err != nil || len(payload) != wantWireBytes {
+		t.Fatalf("B1-a leaf sizing mismatch: got=%d want=%d err=%v", len(payload), wantWireBytes, err)
+	}
+	decoded, err := cvDecodeLeafScalar(payload, context, receivers, validators)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range decoded.Receivers {
+		if len(decoded.Receivers[i].Offer.Ownership.ScalarCoinResponses) != 0 {
+			t.Fatalf("public leaf receiver %d retained wire-only ownership proof", i+1)
+		}
+	}
+	var output bytes.Buffer
+	writer, err := flate.NewWriter(&output, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("B1-a compact leaf bytes=%d DEFLATE=%d", len(payload), output.Len())
 }
 
 func cvBuildMixedLeafScalarForTest(
@@ -439,6 +440,9 @@ func cvBuildMixedLeafScalarForTest(
 	acks := make([]*cvACKEvidenceScalar, len(context.NewRoster))
 	var fallbackOffer *cvReceiverLaneOfferScalar
 	var fallbackWitness *cvDealerReceiverWitnessScalar
+	ackOffers := make([]*cvReceiverLaneOfferScalar, 0, len(context.NewRoster)-1)
+	ackKeys := make([]bls12381.G1Affine, 0, len(context.NewRoster)-1)
+	ackWitnesses := make([]*cvDealerReceiverWitnessScalar, 0, len(context.NewRoster)-1)
 	for i, receiverID := range context.NewRoster {
 		index := i + 1
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
@@ -463,6 +467,13 @@ func cvBuildMixedLeafScalarForTest(
 		if err != nil {
 			t.Fatal(err)
 		}
+		ackOffers = append(ackOffers, offers[i])
+		ackKeys = append(ackKeys, receivers.encryptionPublicKeys[i])
+		ackWitnesses = append(ackWitnesses, witness)
+	}
+	blindingProof, err := cvProveBlindingScalar(context, dealer, ackOffers, ackKeys, ackWitnesses)
+	if err != nil {
+		t.Fatal(err)
 	}
 	evidence, err := cvBuildFallbackEvidenceScalar(
 		context, dealer, []*cvReceiverLaneOfferScalar{fallbackOffer},
@@ -481,7 +492,7 @@ func cvBuildMixedLeafScalarForTest(
 	leaf, err := cvBuildLeafScalar(
 		context, dealer, commitments, coreProof, offers, acks,
 		&cvEvidencePartitionScalar{ACKReceiverIndices: ackIndices, FallbackReceiverIndices: []int{fallbackIndex}},
-		evidence, receivers, validators,
+		blindingProof, evidence, receivers, validators,
 	)
 	if err != nil {
 		t.Fatal(err)

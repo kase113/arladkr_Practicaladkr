@@ -11,6 +11,7 @@ import (
 
 const (
 	cvLaneOfferWireDomainScalar      = "ARL-CV-sAPVSS/v2-scalar-group/lane-offer"
+	cvPublicACKLaneWireDomainScalar  = "ARL-CV-sAPVSS/v2-scalar-group/ack-lane"
 	cvFallbackLaneWireDomainScalar   = "ARL-CV-sAPVSS/v2-scalar-group/fallback-lane"
 	cvOwnershipProofWireDomainScalar = "ARL-CV-sAPVSS/v2-scalar-group/ownership-proof"
 	cvACKWireDomainScalar            = "ARL-CV-sAPVSS/v2-scalar-group/ack"
@@ -19,7 +20,6 @@ const (
 )
 
 type cvACKEvidenceScalar struct {
-	Ownership cvOwnershipProofScalar
 	Signature []byte
 }
 
@@ -178,7 +178,6 @@ func cvVerifyDecryptAndSignACKModeScalar(
 		return nil, fr.Element{}, bls12381.G1Affine{}, err
 	}
 	evidence := &cvACKEvidenceScalar{
-		Ownership: cvCloneOwnershipProofScalar(&offer.Ownership),
 		Signature: ed25519.Sign(identitySecret, statement),
 	}
 	return evidence, scalar, blinding, nil
@@ -197,8 +196,7 @@ func cvVerifyACKAfterLocalOwnershipValidationScalar(
 	identityPublicKey ed25519.PublicKey, evidence *cvACKEvidenceScalar,
 ) error {
 	if offer == nil || evidence == nil || len(identityPublicKey) != ed25519.PublicKeySize ||
-		len(evidence.Signature) != ed25519.SignatureSize ||
-		!cvEqualOwnershipProofScalar(&offer.Ownership, &evidence.Ownership) {
+		len(evidence.Signature) != ed25519.SignatureSize {
 		return fmt.Errorf("invalid verified CV V2 ACK evidence")
 	}
 	statement, err := cvACKStatementAfterValidationScalar(context, dealerID, offer)
@@ -214,20 +212,19 @@ func cvVerifyACKModeScalar(
 	evidence *cvACKEvidenceScalar, validatePoints bool,
 ) error {
 	if offer == nil || evidence == nil || len(identityPublicKey) != ed25519.PublicKeySize ||
-		len(evidence.Signature) != ed25519.SignatureSize ||
-		!cvEqualOwnershipProofScalar(&offer.Ownership, &evidence.Ownership) {
+		len(evidence.Signature) != ed25519.SignatureSize {
 		return fmt.Errorf("invalid CV V2 ACK evidence")
 	}
-	var ownershipErr error
+	var shapeErr error
 	if validatePoints {
-		ownershipErr = cvVerifyOwnershipScalar(context, dealerID, offer, receiverPublicKey)
+		shapeErr = cvValidateLaneOfferShapeScalar(context, offer, receiverPublicKey)
 	} else {
-		ownershipErr = cvVerifyOwnershipAfterPointDecodingScalar(context, dealerID, offer, receiverPublicKey)
+		shapeErr = cvValidateLaneOfferShapeAfterPointDecodingScalar(context, offer, receiverPublicKey)
 	}
-	if ownershipErr != nil {
-		return ownershipErr
+	if shapeErr != nil {
+		return shapeErr
 	}
-	statement, err := cvACKStatementAfterValidationScalar(context, dealerID, offer)
+	statement, err := cvACKStatementModeScalar(context, dealerID, offer, validatePoints)
 	if err != nil || !ed25519.Verify(identityPublicKey, statement, evidence.Signature) {
 		return fmt.Errorf("invalid CV V2 ACK signature")
 	}
@@ -268,11 +265,6 @@ func cvACKStatementModeScalar(
 	_ = cvWriteBytes(&wire, context.ReceiverRegistryDigest)
 	cvWritePoint(&wire, &offer.Evaluation)
 	_ = cvWriteBytes(&wire, ciphertextDigest)
-	ownershipWire, err := cvOwnershipProofScalarCanonicalBytesMode(&offer.Ownership, context, validatePoints)
-	if err != nil {
-		return nil, err
-	}
-	_ = cvWriteBytes(&wire, ownershipWire)
 	return hashBytes([]byte(cvACKStatementDomainScalar), wire.Bytes()), nil
 }
 
@@ -471,6 +463,119 @@ func cvDecodeReceiverLaneOfferScalarMode(
 	return offer, nil
 }
 
+func cvPublicACKLaneOfferScalarCanonicalBytes(
+	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
+	receiverPublicKey *bls12381.G1Affine,
+) ([]byte, error) {
+	if dealerID < 0 || cvValidateLaneOfferShapeScalar(context, offer, receiverPublicKey) != nil {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane offer")
+	}
+	return cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(context, dealerID, offer)
+}
+
+func cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(
+	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
+) ([]byte, error) {
+	if context == nil || dealerID < 0 || offer == nil || offer.ReceiverID < 0 || offer.ReceiverIndex <= 0 {
+		return nil, fmt.Errorf("invalid verified CV V2 public ACK lane offer")
+	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil || len(offer.ScalarChunks) != chunks {
+		return nil, fmt.Errorf("invalid verified CV V2 public ACK lane dimensions")
+	}
+	contextDigest, err := cvLeafContextDigestScalar(context)
+	if err != nil {
+		return nil, err
+	}
+	var wire bytes.Buffer
+	_ = cvWriteBytes(&wire, []byte(cvPublicACKLaneWireDomainScalar))
+	_ = cvWriteBytes(&wire, contextDigest)
+	cvWriteUint64(&wire, uint64(dealerID))
+	cvWriteUint64(&wire, uint64(offer.ReceiverID))
+	if err := cvWriteUint32(&wire, offer.ReceiverIndex); err != nil {
+		return nil, err
+	}
+	cvWritePoint(&wire, &offer.Evaluation)
+	if err := cvWriteUint32(&wire, len(offer.ScalarChunks)); err != nil {
+		return nil, err
+	}
+	for chunk := range offer.ScalarChunks {
+		cvWriteCiphertext(&wire, &offer.ScalarChunks[chunk])
+	}
+	cvWriteCiphertext(&wire, &offer.Blinding)
+	return wire.Bytes(), nil
+}
+
+func cvDecodePublicACKLaneOfferScalarSidechannel(
+	wire []byte, side *cvDecodeSidechannelScalar, context *cvLeafContextScalar,
+	expectedDealer, expectedReceiverID, expectedReceiverIndex int,
+) (*cvReceiverLaneOfferScalar, error) {
+	if expectedDealer < 0 || cvValidateLeafContextScalar(context) != nil ||
+		expectedReceiverIndex <= 0 || expectedReceiverIndex > len(context.NewRoster) ||
+		context.NewRoster[expectedReceiverIndex-1] != expectedReceiverID {
+		return nil, fmt.Errorf("invalid expected CV V2 public ACK lane binding")
+	}
+	r := newCVWireReaderSide(wire, side)
+	domain, err := r.bytes(len(cvPublicACKLaneWireDomainScalar))
+	if err != nil || !bytes.Equal(domain, []byte(cvPublicACKLaneWireDomainScalar)) {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane domain")
+	}
+	contextDigest, err := r.bytes(32)
+	expectedContextDigest, digestErr := cvLeafContextDigestScalar(context)
+	if err != nil || digestErr != nil || !bytes.Equal(contextDigest, expectedContextDigest) {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane context")
+	}
+	dealer, err := r.uint64()
+	if err != nil || dealer != uint64(expectedDealer) {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane dealer")
+	}
+	receiverID, err := r.uint64()
+	if err != nil || receiverID != uint64(expectedReceiverID) {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane receiver")
+	}
+	receiverIndex, err := r.uint32()
+	if err != nil || receiverIndex != expectedReceiverIndex {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane receiver index")
+	}
+	evaluation, err := r.pointDeferred()
+	if err != nil {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane evaluation")
+	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		return nil, err
+	}
+	offer := &cvReceiverLaneOfferScalar{
+		ReceiverID: expectedReceiverID, ReceiverIndex: expectedReceiverIndex, Evaluation: evaluation,
+		ScalarChunks: make([]cvElGamalCiphertext, chunks),
+	}
+	count, err := r.uint32()
+	if err != nil || count != chunks {
+		return nil, fmt.Errorf("invalid CV V2 public ACK scalar chunk count")
+	}
+	for chunk := 0; chunk < chunks; chunk++ {
+		offer.ScalarChunks[chunk], err = r.ciphertextDeferred()
+		if err != nil {
+			return nil, fmt.Errorf("invalid CV V2 public ACK scalar ciphertext")
+		}
+	}
+	offer.Blinding, err = r.ciphertextDeferred()
+	if err != nil {
+		return nil, fmt.Errorf("invalid CV V2 public ACK blinding ciphertext")
+	}
+	if r.reader.Len() != 0 {
+		return nil, fmt.Errorf("trailing CV V2 public ACK lane bytes")
+	}
+	if err := r.assertDecodedSubgroup(); err != nil {
+		return nil, fmt.Errorf("invalid CV V2 public ACK lane point: %w", err)
+	}
+	canonical, err := cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(context, expectedDealer, offer)
+	if err != nil || !bytes.Equal(canonical, wire) {
+		return nil, fmt.Errorf("non-canonical CV V2 public ACK lane")
+	}
+	return offer, nil
+}
+
 func cvOwnershipProofScalarCanonicalBytesAfterValidation(
 	proof *cvOwnershipProofScalar, context *cvLeafContextScalar,
 ) ([]byte, error) {
@@ -595,18 +700,13 @@ func cvACKEvidenceScalarCanonicalBytesAfterValidation(
 }
 
 func cvACKEvidenceScalarCanonicalBytesMode(
-	evidence *cvACKEvidenceScalar, context *cvLeafContextScalar, validatePoints bool,
+	evidence *cvACKEvidenceScalar, _ *cvLeafContextScalar, _ bool,
 ) ([]byte, error) {
 	if evidence == nil || len(evidence.Signature) != ed25519.SignatureSize {
 		return nil, fmt.Errorf("invalid CV V2 ACK evidence")
 	}
-	ownershipWire, err := cvOwnershipProofScalarCanonicalBytesMode(&evidence.Ownership, context, validatePoints)
-	if err != nil {
-		return nil, err
-	}
 	var wire bytes.Buffer
 	_ = cvWriteBytes(&wire, []byte(cvACKWireDomainScalar))
-	_ = cvWriteBytes(&wire, ownershipWire)
 	_ = cvWriteBytes(&wire, evidence.Signature)
 	return wire.Bytes(), nil
 }
@@ -616,26 +716,18 @@ func cvDecodeACKEvidenceScalar(wire []byte, context *cvLeafContextScalar) (*cvAC
 }
 
 func cvDecodeACKEvidenceScalarSidechannel(
-	wire []byte, side *cvDecodeSidechannelScalar, context *cvLeafContextScalar,
+	wire []byte, _ *cvDecodeSidechannelScalar, context *cvLeafContextScalar,
 ) (*cvACKEvidenceScalar, error) {
 	r := newCVWireReader(wire)
 	domain, err := r.bytes(len(cvACKWireDomainScalar))
 	if err != nil || !bytes.Equal(domain, []byte(cvACKWireDomainScalar)) {
 		return nil, fmt.Errorf("invalid CV V2 ACK domain")
 	}
-	ownershipWire, err := r.bytes(cvMaxLeafProofWireBytes)
-	if err != nil {
-		return nil, fmt.Errorf("invalid CV V2 ACK ownership proof")
-	}
-	ownership, err := cvDecodeOwnershipProofScalarSidechannel(ownershipWire, side, context)
-	if err != nil {
-		return nil, err
-	}
 	signature, err := r.bytes(ed25519.SignatureSize)
 	if err != nil || len(signature) != ed25519.SignatureSize || r.reader.Len() != 0 {
 		return nil, fmt.Errorf("invalid CV V2 ACK signature framing")
 	}
-	evidence := &cvACKEvidenceScalar{Ownership: *ownership, Signature: signature}
+	evidence := &cvACKEvidenceScalar{Signature: signature}
 	canonical, err := cvACKEvidenceScalarCanonicalBytesAfterValidation(evidence, context)
 	if err != nil || !bytes.Equal(canonical, wire) {
 		return nil, fmt.Errorf("non-canonical CV V2 ACK evidence")

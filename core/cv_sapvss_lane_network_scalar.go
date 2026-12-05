@@ -267,6 +267,9 @@ func (s *cvAPDBNetworkServiceScalar) BuildLeafMaterialScalar(ctx context.Context
 	}
 	acks := make([]*cvACKEvidenceScalar, len(s.cfg.NewRoster))
 	partition := &cvEvidencePartitionScalar{}
+	ackOffers := make([]*cvReceiverLaneOfferScalar, 0, len(s.cfg.NewRoster))
+	ackKeys := make([]bls12381.G1Affine, 0, len(s.cfg.NewRoster))
+	ackWitnesses := make([]*cvDealerReceiverWitnessScalar, 0, len(s.cfg.NewRoster))
 	fallbackOffers := make([]*cvReceiverLaneOfferScalar, 0, len(s.cfg.NewRoster)-quorum)
 	fallbackKeys := make([]bls12381.G1Affine, 0, len(s.cfg.NewRoster)-quorum)
 	fallbackWitnesses := make([]*cvDealerReceiverWitnessScalar, 0, len(s.cfg.NewRoster)-quorum)
@@ -276,6 +279,9 @@ func (s *cvAPDBNetworkServiceScalar) BuildLeafMaterialScalar(ctx context.Context
 		if ack, ok := pending.acks[index]; ok {
 			acks[index-1] = ack
 			partition.ACKReceiverIndices = append(partition.ACKReceiverIndices, index)
+			ackOffers = append(ackOffers, pending.offers[index-1])
+			ackKeys = append(ackKeys, s.cfg.Receivers.encryptionPublicKeys[index-1])
+			ackWitnesses = append(ackWitnesses, pending.witnesses[index-1])
 			continue
 		}
 		partition.FallbackReceiverIndices = append(partition.FallbackReceiverIndices, index)
@@ -284,6 +290,12 @@ func (s *cvAPDBNetworkServiceScalar) BuildLeafMaterialScalar(ctx context.Context
 		fallbackWitnesses = append(fallbackWitnesses, pending.witnesses[index-1])
 	}
 	s.mu.Unlock()
+	blindingProof, err := cvProveBlindingScalar(
+		s.cfg.LeafContext, s.cfg.LocalNode, ackOffers, ackKeys, ackWitnesses,
+	)
+	if err != nil {
+		return nil, err
+	}
 	var fallback *cvFallbackEvidenceScalar
 	if len(fallbackOffers) > 0 {
 		fallback, err = cvBuildFallbackEvidenceScalar(
@@ -294,7 +306,7 @@ func (s *cvAPDBNetworkServiceScalar) BuildLeafMaterialScalar(ctx context.Context
 		}
 	}
 	leaf, wire, err := cvBuildLeafMaterialAfterValidationScalar(
-		s.cfg.LeafContext, s.cfg.LocalNode, commitments, coreProof, pending.offers, acks, partition, fallback,
+		s.cfg.LeafContext, s.cfg.LocalNode, commitments, coreProof, pending.offers, acks, partition, blindingProof, fallback,
 		s.cfg.Receivers, s.cfg.Validators,
 	)
 	if err != nil {
@@ -356,20 +368,18 @@ func cvLeafWireSizeScalar(context *cvLeafContextScalar, chunks, fallbackCount in
 
 	coreProofBytes := cvFramedWireSizeScalar(len(cvCoreProofWireDomainScalar)) +
 		cvPointVectorWireSizeScalar(coefficients) + 2*cvScalarVectorWireSizeScalar(coefficients)
-	ownershipProofBytes := cvFramedWireSizeScalar(len(cvOwnershipProofWireDomainScalar)) +
-		2*cvPointVectorWireSizeScalar(chunks) + 3*pointBytes +
-		2*cvScalarVectorWireSizeScalar(chunks) + 2*fr.Bytes
 	fallbackLaneBytes := cvLaneWireSizeScalar(len(cvFallbackLaneWireDomainScalar), chunks, ciphertextBytes)
-	ackLaneBytes := cvLaneWireSizeScalar(len(cvLaneOfferWireDomainScalar), chunks, ciphertextBytes) +
-		cvFramedWireSizeScalar(ownershipProofBytes)
+	ackLaneBytes := cvLaneWireSizeScalar(len(cvPublicACKLaneWireDomainScalar), chunks, ciphertextBytes)
 	ackEvidenceBytes := cvFramedWireSizeScalar(len(cvACKWireDomainScalar)) +
-		cvFramedWireSizeScalar(ownershipProofBytes) + cvFramedWireSizeScalar(ed25519.SignatureSize)
+		cvFramedWireSizeScalar(ed25519.SignatureSize)
+	blindingProofBytes := cvBlindingProofWireSizeScalar(ackCount)
 	partitionBytes := cvFramedWireSizeScalar(len(cvEvidencePartitionWireDomainScalar)) +
 		cvFramedWireSizeScalar(32) + 2*4 + receivers*4
 
 	unsignedBytes := cvFramedWireSizeScalar(len(cvLeafUnsignedWireDomainScalar)) +
 		cvFramedWireSizeScalar(len(contextWire)) + 8 + cvPointVectorWireSizeScalar(coefficients) +
-		cvFramedWireSizeScalar(coreProofBytes) + cvFramedWireSizeScalar(partitionBytes) + 4
+		cvFramedWireSizeScalar(coreProofBytes) + cvFramedWireSizeScalar(partitionBytes) + 4 +
+		cvFramedWireSizeScalar(blindingProofBytes)
 	unsignedBytes += fallbackCount * (4 + cvFramedWireSizeScalar(fallbackLaneBytes))
 	unsignedBytes += ackCount * (4 + cvFramedWireSizeScalar(ackLaneBytes) + cvFramedWireSizeScalar(ackEvidenceBytes))
 	if fallbackCount == 0 {

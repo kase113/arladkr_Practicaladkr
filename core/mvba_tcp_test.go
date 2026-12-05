@@ -6,6 +6,7 @@ import (
 	"encoding/gob"
 	"strings"
 	"testing"
+	"time"
 
 	dmvba "dumbomvba_go/core"
 )
@@ -162,5 +163,48 @@ func TestArladkrMVBAPoolLanesScaleBeforeLargeCommittees(t *testing.T) {
 		if got := arlMVBAPoolLanes(test.n); got != test.want {
 			t.Fatalf("n=%d lanes=%d, want %d", test.n, got, test.want)
 		}
+	}
+}
+
+func TestArladkrTCPNetOfflinePeerCooldownShortCircuits(t *testing.T) {
+	hub := &arladkrTCPHub{
+		addrByID:     map[int]string{1: "127.0.0.1:1"},
+		dialTO:       100 * time.Millisecond,
+		retries:      2,
+		backoff:      20 * time.Millisecond,
+		dialCooldown: 500 * time.Millisecond,
+		closed:       make(chan struct{}),
+		peerFails:    make(map[int]arlPeerDialFailure),
+	}
+	neti := &arladkrTCPNet{id: 0, hub: hub}
+
+	msg := dmvba.ProtocolMessage{Tag: dmvba.TagMVBAPDFinish}
+	if err := neti.Send(1, msg); err == nil {
+		t.Fatal("expected initial Send to unreachable port to fail")
+	}
+
+	start := time.Now()
+	for i := 0; i < 5; i++ {
+		if err := neti.Send(1, msg); err == nil {
+			t.Fatalf("expected cooldown Send %d to fail", i)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
+		t.Fatalf("offline-peer cooldown did not short-circuit fast: elapsed=%v", elapsed)
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- hub.sleepOrClosed(5 * time.Second)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(hub.closed)
+	select {
+	case completed := <-done:
+		if completed {
+			t.Fatal("sleepOrClosed returned true after hub closed")
+		}
+	case <-time.After(150 * time.Millisecond):
+		t.Fatal("sleepOrClosed did not abort promptly on hub close")
 	}
 }

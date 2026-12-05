@@ -47,24 +47,31 @@ type arladkrMVBAWire struct {
 
 // ── TCP hub (per-node listener) ────────────────────────────────────────────
 
+type arlPeerDialFailure struct {
+	until    time.Time
+	failures int
+}
+
 type arladkrTCPHub struct {
-	sid       string
-	addrByID  map[int]string
-	recv      []chan dmvba.ReceivedMessage
-	lnByID    map[int]net.Listener
-	lockPaths map[int]string
-	closed    chan struct{}
-	wg        sync.WaitGroup
-	dialTO    time.Duration
-	writeTO   time.Duration
-	readTO    time.Duration
-	retries   int
-	backoff   time.Duration
-	enqueueTO time.Duration
-	runtime   *runtimeCrypto
-	poolMu    sync.Mutex
-	conns     map[string]*arlPoolConn
-	poolLanes int
+	sid          string
+	addrByID     map[int]string
+	recv         []chan dmvba.ReceivedMessage
+	lnByID       map[int]net.Listener
+	lockPaths    map[int]string
+	closed       chan struct{}
+	wg           sync.WaitGroup
+	dialTO       time.Duration
+	writeTO      time.Duration
+	readTO       time.Duration
+	retries      int
+	backoff      time.Duration
+	dialCooldown time.Duration
+	enqueueTO    time.Duration
+	runtime      *runtimeCrypto
+	poolMu       sync.Mutex
+	conns        map[string]*arlPoolConn
+	peerFails    map[int]arlPeerDialFailure
+	poolLanes    int
 }
 
 var (
@@ -183,12 +190,14 @@ func newArladkrTCPHub(cfg Config, recv []chan dmvba.ReceivedMessage) (*arladkrTC
 		dialTO:    arlDurationFromEnv("RLADKR_MVBA_DIAL_TIMEOUT_MS", 3000*time.Millisecond),
 		writeTO:   arlDurationFromEnv("RLADKR_MVBA_WRITE_TIMEOUT_MS", 3000*time.Millisecond),
 		readTO:    arlDurationFromEnv("RLADKR_MVBA_READ_TIMEOUT_MS", defaultArlMVBAReadTimeout(n)),
-		retries:   arlIntFromEnv("RLADKR_MVBA_SEND_RETRIES", 15),
-		backoff:   arlDurationFromEnv("RLADKR_MVBA_RETRY_BACKOFF_MS", 120*time.Millisecond),
-		enqueueTO: arlDurationFromEnv("RLADKR_MVBA_ENQUEUE_TIMEOUT_MS", 500*time.Millisecond),
-		runtime:   cfg.runtime,
-		conns:     make(map[string]*arlPoolConn),
-		poolLanes: arlMVBAPoolLanes(n),
+		retries:      arlIntFromEnv("RLADKR_MVBA_SEND_RETRIES", 15),
+		backoff:      arlDurationFromEnv("RLADKR_MVBA_RETRY_BACKOFF_MS", 120*time.Millisecond),
+		dialCooldown: arlDurationFromEnv("RLADKR_MVBA_DIAL_COOLDOWN_MS", 5000*time.Millisecond),
+		enqueueTO:    arlDurationFromEnv("RLADKR_MVBA_ENQUEUE_TIMEOUT_MS", 500*time.Millisecond),
+		runtime:      cfg.runtime,
+		conns:        make(map[string]*arlPoolConn),
+		peerFails:    make(map[int]arlPeerDialFailure),
+		poolLanes:    arlMVBAPoolLanes(n),
 	}
 
 	dialHost := resolveDialHost(cfg.AgreementBindHost)
@@ -459,20 +468,30 @@ func (n *arladkrTCPNet) Send(to int, msg dmvba.ProtocolMessage) error {
 		return n.sendWithConnReuse(to, addr, msg, writeFrame)
 	}
 
-	// Dial new connection with retry.
-	for attempt := 0; attempt < n.hub.retries; attempt++ {
+	// Dial new connection with offline-peer cooldown and close-aware backoff.
+	inCooldown, attempts := n.hub.peerDialBudget(to)
+	if inCooldown {
+		return fmt.Errorf("arladkr mvba tcp send skipped (peer %d in dial cooldown)", to)
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		conn, err := arlDialWithBandwidth("tcp", addr, n.hub.dialTO)
 		if err != nil {
-			time.Sleep(time.Duration(attempt+1) * n.hub.backoff)
+			if attempt+1 < attempts && !n.hub.sleepOrClosed(time.Duration(attempt+1)*n.hub.backoff) {
+				return fmt.Errorf("arladkr mvba tcp hub closed %d->%d", n.id, to)
+			}
 			continue
 		}
 		err = writeFrame(conn)
 		_ = conn.Close()
 		if err == nil {
+			n.hub.clearPeerDialFailure(to)
 			return nil
 		}
-		time.Sleep(time.Duration(attempt+1) * n.hub.backoff)
+		if attempt+1 < attempts && !n.hub.sleepOrClosed(time.Duration(attempt+1)*n.hub.backoff) {
+			return fmt.Errorf("arladkr mvba tcp hub closed %d->%d", n.id, to)
+		}
 	}
+	n.hub.recordPeerDialFailure(to)
 	return fmt.Errorf("arladkr mvba tcp send failed %d->%d", n.id, to)
 }
 
@@ -630,13 +649,20 @@ func (n *arladkrTCPNet) sendWithConnReuse(to int, addr string, msg dmvba.Protoco
 		delete(n.hub.conns, poolKey)
 	}
 	n.hub.poolMu.Unlock()
-	for attempt := 0; attempt < n.hub.retries; attempt++ {
+	inCooldown, attempts := n.hub.peerDialBudget(to)
+	if inCooldown {
+		return fmt.Errorf("arladkr mvba tcp send skipped (peer %d in dial cooldown)", to)
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		conn, err := arlDialWithBandwidth("tcp", addr, n.hub.dialTO)
 		if err != nil {
-			time.Sleep(time.Duration(attempt+1) * n.hub.backoff)
+			if attempt+1 < attempts && !n.hub.sleepOrClosed(time.Duration(attempt+1)*n.hub.backoff) {
+				return fmt.Errorf("arladkr mvba tcp hub closed %d->%d", n.id, to)
+			}
 			continue
 		}
 		if err := writeFrame(conn); err == nil {
+			n.hub.clearPeerDialFailure(to)
 			n.hub.poolMu.Lock()
 			if n.hub.conns == nil {
 				n.hub.conns = make(map[string]*arlPoolConn)
@@ -651,9 +677,89 @@ func (n *arladkrTCPNet) sendWithConnReuse(to int, addr string, msg dmvba.Protoco
 			return nil
 		}
 		_ = conn.Close()
-		time.Sleep(time.Duration(attempt+1) * n.hub.backoff)
+		if attempt+1 < attempts && !n.hub.sleepOrClosed(time.Duration(attempt+1)*n.hub.backoff) {
+			return fmt.Errorf("arladkr mvba tcp hub closed %d->%d", n.id, to)
+		}
 	}
+	n.hub.recordPeerDialFailure(to)
 	return fmt.Errorf("arladkr mvba tcp send failed %d->%d", n.id, to)
+}
+
+func (h *arladkrTCPHub) sleepOrClosed(d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	if h == nil || h.closed == nil {
+		time.Sleep(d)
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-h.closed:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (h *arladkrTCPHub) peerDialBudget(to int) (bool, int) {
+	if h == nil {
+		return false, 1
+	}
+	attempts := h.retries
+	if attempts <= 0 {
+		attempts = 1
+	}
+	if h.dialCooldown <= 0 {
+		return false, attempts
+	}
+	h.poolMu.Lock()
+	defer h.poolMu.Unlock()
+	if h.peerFails == nil {
+		return false, attempts
+	}
+	st, ok := h.peerFails[to]
+	if !ok {
+		return false, attempts
+	}
+	if time.Now().Before(st.until) {
+		return true, 0
+	}
+	// Cooldown expired: allow one single fast re-probe instead of full retry loop.
+	return false, 1
+}
+
+func (h *arladkrTCPHub) recordPeerDialFailure(to int) {
+	if h == nil || h.dialCooldown <= 0 {
+		return
+	}
+	h.poolMu.Lock()
+	defer h.poolMu.Unlock()
+	if h.peerFails == nil {
+		h.peerFails = make(map[int]arlPeerDialFailure)
+	}
+	st := h.peerFails[to]
+	st.failures++
+	shift := st.failures - 1
+	if shift > 3 {
+		shift = 3
+	}
+	cooldown := h.dialCooldown << uint(shift)
+	if cooldown > 30*time.Second {
+		cooldown = 30 * time.Second
+	}
+	st.until = time.Now().Add(cooldown)
+	h.peerFails[to] = st
+}
+
+func (h *arladkrTCPHub) clearPeerDialFailure(to int) {
+	if h == nil {
+		return
+	}
+	h.poolMu.Lock()
+	delete(h.peerFails, to)
+	h.poolMu.Unlock()
 }
 
 func (h *arladkrTCPHub) closeConns() {

@@ -211,6 +211,7 @@ func main() {
 		cvLocalReceiverRaw       = flag.String("cv-local-receiver-ids", os.Getenv("RLADKR_LOCAL_RECEIVER_IDS"), "comma-separated local new-committee receiver IDs")
 		cvKeygenOnly             = flag.Bool("cv-keygen-only", false, "generate scalar CV key material and exit")
 		cvKeygenEpoch            = flag.Int("cv-keygen-epoch", 1, "epoch bound into generated scalar CV key material")
+		protocolMode             = flag.String("protocol-mode", core.CVProtocolModeV2, "CV scalar protocol mode: v2|direction-a")
 	)
 	flag.Parse()
 	if *fOld < -1 || *fNew < -1 {
@@ -225,10 +226,12 @@ func main() {
 	if *fNew >= 0 {
 		newFaults = *fNew
 	}
+	protocolModeName := core.NormalizeConfig(core.Config{CVProtocolMode: *protocolMode}).CVProtocolMode
 	effectiveKappa := core.NormalizeConfig(core.Config{
-		FOld:  oldFaults,
-		FNew:  newFaults,
-		Kappa: *kappa,
+		FOld:           oldFaults,
+		FNew:           newFaults,
+		Kappa:          *kappa,
+		CVProtocolMode: protocolModeName,
 	}).Kappa
 	visited := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) {
@@ -259,13 +262,35 @@ func main() {
 		old[i] = i
 		newC[i] = *n + i
 	}
-	sampling, err := core.ResolveCVScalarSampling(*n, oldFaults, *cvFailureTarget, *cvProposerSample, *cvValidatorSample)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "CV_V2_SAMPLING_ERROR err=%v\n", err)
-		return
+	var samplingTarget string
+	var sampling core.CVScalarSamplingReport
+	if protocolModeName == core.CVProtocolModeDirectionA {
+		dirAKappa, kErr := core.ResolveCVDirAKappa(*n, oldFaults, *cvFailureTarget, effectiveKappa)
+		if kErr != nil {
+			fmt.Fprintf(os.Stderr, "CV_DIRA_KAPPA_ERROR err=%v\n", kErr)
+			return
+		}
+		samplingTarget = dirAKappa.Target
+		if effectiveKappa == 0 {
+			effectiveKappa = dirAKappa.Kappa
+		}
+		sampling = core.CVScalarSamplingReport{
+			Target: dirAKappa.Target, Profile: "direction-a", Policy: "direction-a",
+			ProposerFailureBound:                 dirAKappa.EpochFailureBound.RatString(),
+			ContributorSamplingFailureBound:      "0",
+			PerEpochCombinedSamplingFailureBound: dirAKappa.EpochFailureBound.RatString(),
+		}
+	} else {
+		var sErr error
+		sampling, sErr = core.ResolveCVScalarSampling(*n, oldFaults, *cvFailureTarget, *cvProposerSample, *cvValidatorSample)
+		if sErr != nil {
+			fmt.Fprintf(os.Stderr, "CV_V2_SAMPLING_ERROR err=%v\n", sErr)
+			return
+		}
+		*cvProposerSample = sampling.ProposerSampleSize
+		*cvValidatorSample = sampling.ValidatorSampleSize
+		samplingTarget = sampling.Target
 	}
-	*cvProposerSample = sampling.ProposerSampleSize
-	*cvValidatorSample = sampling.ValidatorSampleSize
 	runTimeoutValue := *runTimeout
 	if !visited["timeout"] {
 		runTimeoutValue = defaultBenchRunTimeout(*n)
@@ -292,7 +317,8 @@ func main() {
 			OldFaults: oldFaults, NewFaults: newFaults,
 			Kappa:                effectiveKappa,
 			CVProposerSampleSize: *cvProposerSample, CVValidatorSampleSize: *cvValidatorSample,
-			CVSamplingFailureTarget: sampling.Target,
+			CVSamplingFailureTarget: samplingTarget,
+			CVProtocolMode:          protocolModeName,
 		}
 		if err := core.GenerateCVScalarKeyMaterial(*cvPublicKeyDir, *cvLocalSecretDir, scalarKeyConfig); err != nil {
 			fmt.Fprintf(os.Stderr, "CV_V2_KEYGEN_ERROR err=%v\n", err)
@@ -332,6 +358,8 @@ func main() {
 			NewFaults:                   newFaults,
 			CVProposerSampleSize:        *cvProposerSample,
 			CVValidatorSampleSize:       *cvValidatorSample,
+			CVSamplingFailureTarget:     samplingTarget,
+			CVProtocolMode:              protocolModeName,
 			Kappa:                       effectiveKappa,
 			AgreementTransport:          *transport,
 			AgreementBindHost:           *bindHost,
@@ -386,7 +414,8 @@ func main() {
 				NewFaults:                   newFaults,
 				CVProposerSampleSize:        *cvProposerSample,
 				CVValidatorSampleSize:       *cvValidatorSample,
-				CVSamplingFailureTarget:     sampling.Target,
+				CVSamplingFailureTarget:     samplingTarget,
+				CVProtocolMode:              protocolModeName,
 				Kappa:                       effectiveKappa,
 				AgreementTransport:          *transport,
 				AgreementBindHost:           *bindHost,

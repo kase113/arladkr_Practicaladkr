@@ -84,7 +84,7 @@ func cvGenerateOldCommitteeKeyBundleScalar(
 	}{
 		{cvScalarRoleAPDB, params.apdbLockThreshold},
 		{cvScalarRoleControl, params.decisionThreshold},
-		{cvScalarRoleCoin, params.componentCount},
+		{cvScalarRoleCoin, params.recoveryThreshold},
 	}
 	for _, role := range roles {
 		if role.threshold <= 0 || role.threshold > len(members) {
@@ -265,7 +265,7 @@ func cvLoadOldCommitteeKeyBundleScalar(
 	}{
 		{cvScalarRoleAPDB, params.apdbLockThreshold},
 		{cvScalarRoleControl, params.decisionThreshold},
-		{cvScalarRoleCoin, params.componentCount},
+		{cvScalarRoleCoin, params.recoveryThreshold},
 	}
 	validated, err := cvValidateOldCommitteeKeyBundleScalar(&registry, members, roles)
 	if err != nil {

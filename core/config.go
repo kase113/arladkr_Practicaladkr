@@ -16,6 +16,8 @@ const (
 	APVSSFullProofCompactBatch   = "compact-batch"
 	APVSSFullProofFieldCongruent = "field-congruent"
 	APVSSFallbackFeldmanBatch    = "feldman-batch-v1"
+	CVProtocolModeV2             = "v2"
+	CVProtocolModeDirectionA     = "direction-a"
 )
 
 type Config struct {
@@ -98,6 +100,8 @@ type Config struct {
 	CVLocalSecretDir string
 	// CVLocalReceiverIDs identifies the new-committee receiver hosted here.
 	CVLocalReceiverIDs []int
+	// CVProtocolMode selects v2 (default) or direction-a.
+	CVProtocolMode string
 
 	runtime           *runtimeCrypto
 	cvRuntimeScalar   *cvEpochRuntimeScalar
@@ -182,7 +186,8 @@ func NormalizeConfig(cfg Config) Config {
 	if out.FNew == 0 {
 		out.FNew = out.NewFaults
 	}
-	if out.Kappa == 0 {
+	out.CVProtocolMode = strings.ToLower(strings.TrimSpace(out.CVProtocolMode))
+	if out.Kappa == 0 && out.CVProtocolMode != CVProtocolModeDirectionA {
 		out.Kappa = out.OldFaults + 1
 	}
 	if strings.TrimSpace(out.CVSamplingFailureTarget) == "" {
@@ -274,8 +279,17 @@ func ValidateConfig(cfg Config) error {
 	if len(newCommittee) < 3*cfg.FNew+1 {
 		return errors.New("new committee does not satisfy n_n >= 3f_n+1")
 	}
-	if cfg.Kappa != cfg.FOld+1 {
-		return errors.New("aggregate dealer count must equal f_o+1")
+	switch cfg.CVProtocolMode {
+	case "", CVProtocolModeV2:
+		if cfg.Kappa != cfg.FOld+1 {
+			return errors.New("aggregate dealer count must equal f_o+1")
+		}
+	case CVProtocolModeDirectionA:
+		if cfg.Kappa < 0 || cfg.Kappa > cfg.FOld+1 {
+			return errors.New("Direction A kappa must be in [0,f_o+1]")
+		}
+	default:
+		return errors.New("invalid CV protocol mode")
 	}
 	if cfg.SendRetryMax <= 0 {
 		return errors.New("invalid send retry max")

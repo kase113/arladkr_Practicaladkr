@@ -27,5 +27,9 @@ func PrepareConfigRuntime(cfg Config) (Config, error) {
 
 // RunEpoch executes the production scalar CV-sAPVSS protocol.
 func RunEpoch(ctx context.Context, cfg Config) (*EpochResult, error) {
-	return RunCVEpochScalar(ctx, NormalizeConfig(cfg))
+	c := NormalizeConfig(cfg)
+	if c.CVProtocolMode == CVProtocolModeDirectionA {
+		return RunCVEpochDirectionAScalar(ctx, c)
+	}
+	return RunCVEpochScalar(ctx, c)
 }

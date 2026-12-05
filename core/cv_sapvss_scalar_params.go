@@ -169,7 +169,14 @@ func cvRequireScalarFallbackBackend() error {
 }
 
 func cvValidateScalarStartup(cfg Config) (cvScalarParams, error) {
-	params, err := cvDeriveScalarParams(cfg)
+	c := NormalizeConfig(cfg)
+	var params cvScalarParams
+	var err error
+	if c.CVProtocolMode == CVProtocolModeDirectionA {
+		params, _, err = cvDeriveDirAParams(c)
+	} else {
+		params, err = cvDeriveScalarParams(c)
+	}
 	if err != nil {
 		return cvScalarParams{}, err
 	}

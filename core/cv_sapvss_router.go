@@ -61,6 +61,18 @@ const (
 	cvTagCertifiedCandidateAnnounceScalar = "CV_V2_CERTIFIED_CANDIDATE_ANNOUNCE"
 	cvTagCertifiedCandidateFetchScalar    = "CV_V2_CERTIFIED_CANDIDATE_FETCH"
 	cvTagCertifiedCandidateResponseScalar = "CV_V2_CERTIFIED_CANDIDATE_RESPONSE"
+	cvTagDirACompLockScalar               = "CV_DIRA_COMP_LOCK"
+	cvTagDirAPullLocksScalar              = "CV_DIRA_PULL_LOCKS"
+	cvTagDirAPushLocksScalar              = "CV_DIRA_PUSH_LOCKS"
+	cvTagDirAPoolLockReqScalar            = "CV_DIRA_POOL_LOCK_REQ"
+	cvTagDirAPoolLockShareScalar          = "CV_DIRA_POOL_LOCK_SHARE"
+	cvTagDirAPoolCertReqScalar            = "CV_DIRA_POOL_CERT_REQ"
+	cvTagDirAPoolCertShareScalar          = "CV_DIRA_POOL_CERT_SHARE"
+	cvTagDirAFreezeEchoScalar             = "CV_DIRA_FREEZE_ECHO"
+	cvTagDirAPermCoinShareScalar          = "CV_DIRA_PERM_COIN_SHARE"
+	cvTagDirAAggReqScalar                 = "CV_DIRA_AGG_REQ"
+	cvTagDirAAggShareScalar               = "CV_DIRA_AGG_SHARE"
+	cvTagDirAAggDoneScalar                = "CV_DIRA_AGG_DONE"
 )
 
 func cvAllowedNetworkTag(tag string) bool {
@@ -107,7 +119,11 @@ func cvAllowedNetworkTag(tag string) bool {
 		return true
 	case cvTagLaneOfferScalar, cvTagLaneACKScalar, cvTagComponentRefScalar, cvTagCertifiedCandidateScalar,
 		cvTagCertifiedCandidateACKScalar, cvTagCertifiedCandidateACKProbeScalar, cvTagCertifiedCandidateAnnounceScalar,
-		cvTagCertifiedCandidateFetchScalar, cvTagCertifiedCandidateResponseScalar:
+		cvTagCertifiedCandidateFetchScalar, cvTagCertifiedCandidateResponseScalar,
+		cvTagDirACompLockScalar, cvTagDirAPullLocksScalar, cvTagDirAPushLocksScalar,
+		cvTagDirAPoolLockReqScalar, cvTagDirAPoolLockShareScalar, cvTagDirAPoolCertReqScalar,
+		cvTagDirAPoolCertShareScalar, cvTagDirAFreezeEchoScalar, cvTagDirAPermCoinShareScalar,
+		cvTagDirAAggReqScalar, cvTagDirAAggShareScalar, cvTagDirAAggDoneScalar:
 		return true
 	default:
 		return false

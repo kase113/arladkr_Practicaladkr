@@ -456,6 +456,7 @@ type cvAPDBNetworkServiceScalar struct {
 	candidateDigestByProposerScalar     map[int]string
 	candidateOriginsScalar              map[string]map[int]struct{}
 	candidateFetchWaitersScalar         map[string]map[int]struct{}
+	dirAHandler                         func(Message)
 	experimentMetrics                   cvServiceExperimentMetricsScalar
 	done                                chan struct{}
 }
@@ -479,7 +480,7 @@ func newCVAPDBNetworkServiceScalar(
 		!equalInts(coinSigner.memberOrder, cfg.OldRoster) ||
 		cfg.Params.apdbLockThreshold != apdbSigner.Threshold() ||
 		cfg.Params.decisionThreshold != controlSigner.Threshold() ||
-		cfg.Params.componentCount != coinSigner.Threshold() ||
+		cfg.Params.recoveryThreshold != coinSigner.Threshold() ||
 		cfg.Params.recoveryThreshold != cfg.DataShards ||
 		cfg.Params.poolSize <= 0 || cfg.Params.poolSize > len(cfg.OldRoster) {
 		return nil, fmt.Errorf("invalid CV V2 APDB network service configuration")
@@ -2066,17 +2067,26 @@ func (s *cvAPDBNetworkServiceScalar) AwaitValidationResult(
 func (s *cvAPDBNetworkServiceScalar) FinalizeDecision(
 	ctx context.Context, decided *cvAgreementObjectScalar,
 ) (*cvHandoffScalar, error) {
-	if s == nil || ctx == nil || decided == nil || s.cfg.DecisionStore == nil ||
+	if decided == nil {
+		return nil, fmt.Errorf("invalid CV V2 decision finalization input")
+	}
+	return s.FinalizeDecisionHeaderAndARC(ctx, &decided.Header, &decided.ARC)
+}
+
+func (s *cvAPDBNetworkServiceScalar) FinalizeDecisionHeaderAndARC(
+	ctx context.Context, header *cvAggregateHeaderScalar, arc *cvAPDBLockScalar,
+) (*cvHandoffScalar, error) {
+	if s == nil || ctx == nil || header == nil || arc == nil || s.cfg.DecisionStore == nil ||
 		!cvMemberInRosterScalar(s.cfg.LocalNode, s.cfg.OldRoster) {
 		return nil, fmt.Errorf("invalid CV V2 decision finalization input")
 	}
-	statement, err := cvDecisionStatementScalar(s.cfg.ExpectedContext, &decided.Header, &decided.ARC)
+	statement, err := cvDecisionStatementScalar(s.cfg.ExpectedContext, header, arc)
 	if err != nil {
 		return nil, err
 	}
 	localShare, err := s.cfg.DecisionStore.SignHandoffOnce(
 		s.cfg.SID, s.cfg.Epoch, s.cfg.LocalNode, s.cfg.ExpectedContext,
-		&decided.Header, &decided.ARC, s.controlSigner,
+		header, arc, s.controlSigner,
 	)
 	if err != nil {
 		return nil, err
@@ -2111,8 +2121,6 @@ func (s *cvAPDBNetworkServiceScalar) FinalizeDecision(
 		}
 		s.mu.Unlock()
 	}()
-	// Use a wall-clock retry budget so CPU scheduling skew cannot exhaust a
-	// small attempt count while an honest quorum is still responding.
 	budget := cvDecisionRetryBudgetScalar()
 	budgetDeadline := time.Now().Add(budget)
 	for attempt := 0; ; attempt++ {
@@ -2141,7 +2149,6 @@ func (s *cvAPDBNetworkServiceScalar) FinalizeDecision(
 		case <-s.ctx.Done():
 			return nil, s.ctx.Err()
 		case <-pending.ready:
-			// Threshold notification is advisory; the locked check below observes it.
 		default:
 		}
 		s.mu.Lock()
@@ -2167,7 +2174,6 @@ func (s *cvAPDBNetworkServiceScalar) FinalizeDecision(
 			return nil, s.ctx.Err()
 		case <-pending.ready:
 			_ = timer.Stop()
-			// Threshold notification is advisory; the next iteration rechecks it.
 		case <-timer.C:
 		}
 	}
@@ -2191,8 +2197,8 @@ func (s *cvAPDBNetworkServiceScalar) FinalizeDecision(
 		return nil, err
 	}
 	handoff := &cvHandoffScalar{
-		ContextDigest: append([]byte(nil), s.cfg.ExpectedContext...), Header: decided.Header,
-		ARC: decided.ARC, DecCert: decCert,
+		ContextDigest: append([]byte(nil), s.cfg.ExpectedContext...), Header: *header,
+		ARC: *arc, DecCert: decCert,
 	}
 	if err := cvVerifyHandoffScalar(handoff, s.cfg.ExpectedContext, s.apdbSigner, s.controlSigner); err != nil {
 		return nil, err
@@ -3568,7 +3574,20 @@ func (s *cvAPDBNetworkServiceScalar) dispatch(msg Message) {
 		s.handleCertifiedCandidateFetchScalar(msg)
 	case cvTagCertifiedCandidateResponseScalar:
 		s.handleCertifiedCandidateResponseScalar(msg)
+	default:
+		s.mu.Lock()
+		h := s.dirAHandler
+		s.mu.Unlock()
+		if h != nil {
+			h(msg)
+		}
 	}
+}
+
+func (s *cvAPDBNetworkServiceScalar) setDirAHandlerScalar(h func(Message)) {
+	s.mu.Lock()
+	s.dirAHandler = h
+	s.mu.Unlock()
 }
 
 func (s *cvAPDBNetworkServiceScalar) handleLaneOfferScalar(msg Message) {

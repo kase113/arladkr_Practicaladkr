@@ -298,7 +298,7 @@ func newDirATestService(t *testing.T, node int, cfg Config, rt *cvEpochRuntimeSc
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
-	dirA := newCVDirAServiceScalar(context.Background(), svc, nil)
+	dirA := newCVDirAServiceScalar(context.Background(), svc)
 	svc.setDirAHandlerScalar(dirA.handleMessage)
 	t.Cleanup(dirA.Close)
 	return svc, dirA
@@ -588,9 +588,9 @@ func TestRunCVEpochDirectionAScalarFourNodeEndToEnd(t *testing.T) {
 		SID: "dir-a-four-node-epoch", Epoch: 1,
 		OldCommittee: []int{0, 1, 2, 3}, NewCommittee: []int{4, 5, 6, 7},
 		FOld: 1, FNew: 1, OldFaults: 1, NewFaults: 1,
-		CVProtocolMode: CVProtocolModeDirectionA,
+		CVProtocolMode:          CVProtocolModeDirectionA,
 		CVSamplingFailureTarget: "smoke",
-		APVSSMode: APVSSModeACKFallback, APVSSFallbackProfile: apvssFallbackFeldmanBatchProfile,
+		APVSSMode:               APVSSModeACKFallback, APVSSFallbackProfile: apvssFallbackFeldmanBatchProfile,
 		AgreementTransport: "tcp-distributed", AgreementBindHost: "127.0.0.1",
 		AgreementBasePort: cvAvailableEpochScalarBasePort(t),
 		CVPublicKeyDir:    publicDir, CVLocalSecretDir: secretDir,
@@ -674,9 +674,9 @@ func TestRunCVEpochDirectionAScalarSevenNodeWithByzantineFaults(t *testing.T) {
 		SID: "dir-a-seven-node-byz", Epoch: 1,
 		OldCommittee: oldC, NewCommittee: newC,
 		FOld: 2, FNew: 2, OldFaults: 2, NewFaults: 2,
-		CVProtocolMode: CVProtocolModeDirectionA,
+		CVProtocolMode:          CVProtocolModeDirectionA,
 		CVSamplingFailureTarget: "smoke",
-		APVSSMode: APVSSModeACKFallback, APVSSFallbackProfile: apvssFallbackFeldmanBatchProfile,
+		APVSSMode:               APVSSModeACKFallback, APVSSFallbackProfile: apvssFallbackFeldmanBatchProfile,
 		AgreementTransport: "tcp-distributed", AgreementBindHost: "127.0.0.1",
 		AgreementBasePort: cvAvailableEpochScalarBasePort(t),
 		CVPublicKeyDir:    publicDir, CVLocalSecretDir: secretDir,

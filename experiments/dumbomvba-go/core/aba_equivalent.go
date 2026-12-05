@@ -178,8 +178,11 @@ func (m *DumboMVBA) runABA(
 		}
 
 		confKey := abaValuesKey(values)
-		conf[confKey] = map[int]struct{}{m.cfg.ID: {}}
-		confValues[confKey] = append([]int(nil), values...)
+		if conf[confKey] == nil {
+			conf[confKey] = make(map[int]struct{}, n)
+			confValues[confKey] = append([]int(nil), values...)
+		}
+		conf[confKey][m.cfg.ID] = struct{}{}
 		broadcast(abaPhaseMsg{
 			SID: sid, Iter: iter, Round: abaRound, Phase: abaPhaseCONF,
 			Values: append([]int(nil), confValues[confKey]...),

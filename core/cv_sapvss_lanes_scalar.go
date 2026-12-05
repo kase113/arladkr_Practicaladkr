@@ -331,13 +331,6 @@ func cvVerifyOwnershipScalar(
 	return cvVerifyOwnershipModeScalar(context, dealerID, offer, receiverPublicKey, true)
 }
 
-func cvVerifyOwnershipAfterPointDecodingScalar(
-	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
-	receiverPublicKey *bls12381.G1Affine,
-) error {
-	return cvVerifyOwnershipModeScalar(context, dealerID, offer, receiverPublicKey, false)
-}
-
 func cvVerifyOwnershipModeScalar(
 	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
 	receiverPublicKey *bls12381.G1Affine, validatePoints bool,

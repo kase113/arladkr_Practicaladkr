@@ -83,3 +83,71 @@ func TestNormalizeABAValuesRejectsMalformedSets(t *testing.T) {
 		t.Fatalf("normalizeABAValues([1 0]) = %v, want [0 1]", got)
 	}
 }
+
+type delayedAuxToTargetNet struct {
+	inner  Network
+	from   int
+	target int
+	delay  time.Duration
+}
+
+func (n *delayedAuxToTargetNet) Send(to int, msg ProtocolMessage) error {
+	if n.from == 3 && to == n.target && msg.Tag == TagMVBAABA {
+		if body, ok := msg.Body.(abaPhaseMsg); ok && body.Phase == abaPhaseAUX {
+			time.Sleep(n.delay)
+		}
+	}
+	return n.inner.Send(to, msg)
+}
+
+func (n *delayedAuxToTargetNet) Broadcast(msg ProtocolMessage) error {
+	return n.inner.Broadcast(msg)
+}
+
+func TestRunABAEquivalentPreservesEarlyCONFWithOfflineFaults(t *testing.T) {
+	const (
+		n = 7
+		f = 2
+	)
+	recv := make([]chan ReceivedMessage, n)
+	nets := make([]Network, n)
+	for i := 0; i < n; i++ {
+		recv[i] = make(chan ReceivedMessage, 65536)
+	}
+	for i := 0; i < n; i++ {
+		base := &reliableABANet{id: i, peers: recv}
+		if i == 3 {
+			nets[i] = &delayedAuxToTargetNet{inner: base, from: i, target: 4, delay: 40 * time.Millisecond}
+		} else {
+			nets[i] = base
+		}
+	}
+
+	// Simulate f=2 completely offline nodes (5, 6): only 0..4 (n-f=5) run.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	live := 5
+	inputs := []int{1, 1, 1, 1, 1}
+	outputs := make([]int, live)
+	errs := make([]error, live)
+	var wg sync.WaitGroup
+	for i := 0; i < live; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			m := &DumboMVBA{cfg: Config{SID: "aba-early-conf", ID: id, N: n, F: f}, net: nets[id]}
+			outputs[id], errs[id] = m.runABA(ctx, "aba-sid", 0, inputs[id], recv[id], func(string) (int, error) {
+				return 1, nil
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("live node %d ABA failed: %v", i, err)
+		}
+		if outputs[i] != outputs[0] {
+			t.Fatalf("ABA disagreement: node 0=%d node %d=%d", outputs[0], i, outputs[i])
+		}
+	}
+}

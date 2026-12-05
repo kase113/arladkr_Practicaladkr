@@ -751,38 +751,3 @@ func cvCloneOwnershipProofScalar(proof *cvOwnershipProofScalar) cvOwnershipProof
 		BlindingShareResponse:    proof.BlindingShareResponse,
 	}
 }
-
-func cvEqualOwnershipProofScalar(left, right *cvOwnershipProofScalar) bool {
-	if left == nil || right == nil || len(left.ScalarCoinCommitments) != len(right.ScalarCoinCommitments) ||
-		len(left.ScalarCipherCommitments) != len(right.ScalarCipherCommitments) ||
-		len(left.ScalarCoinResponses) != len(right.ScalarCoinResponses) ||
-		len(left.ScalarDigitResponses) != len(right.ScalarDigitResponses) ||
-		!left.BlindingCoinCommitment.Equal(&right.BlindingCoinCommitment) ||
-		!left.BlindingCipherCommitment.Equal(&right.BlindingCipherCommitment) ||
-		!left.EvaluationCommitment.Equal(&right.EvaluationCommitment) ||
-		!left.BlindingCoinResponse.Equal(&right.BlindingCoinResponse) ||
-		!left.BlindingShareResponse.Equal(&right.BlindingShareResponse) {
-		return false
-	}
-	for i := range left.ScalarCoinCommitments {
-		if !left.ScalarCoinCommitments[i].Equal(&right.ScalarCoinCommitments[i]) {
-			return false
-		}
-	}
-	for i := range left.ScalarCipherCommitments {
-		if !left.ScalarCipherCommitments[i].Equal(&right.ScalarCipherCommitments[i]) {
-			return false
-		}
-	}
-	for i := range left.ScalarCoinResponses {
-		if !left.ScalarCoinResponses[i].Equal(&right.ScalarCoinResponses[i]) {
-			return false
-		}
-	}
-	for i := range left.ScalarDigitResponses {
-		if !left.ScalarDigitResponses[i].Equal(&right.ScalarDigitResponses[i]) {
-			return false
-		}
-	}
-	return true
-}

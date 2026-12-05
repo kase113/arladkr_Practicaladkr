@@ -8,29 +8,29 @@ import (
 )
 
 const (
-	cvDirACompLockDomain         = "ARL-CV-sAPVSS/v3-dir-a/comp-lock"
-	cvDirAPullLocksDomain        = "ARL-CV-sAPVSS/v3-dir-a/pull-locks"
-	cvDirAPushLocksDomain        = "ARL-CV-sAPVSS/v3-dir-a/push-locks"
-	cvDirAPoolDigestDomain       = "ARL-CV-sAPVSS/v3-dir-a/pool-digest"
-	cvDirAPoolLockDomain         = "ARL-CV-sAPVSS/v3-dir-a/pool-lock"
-	cvDirAPoolLockReqDomain      = "ARL-CV-sAPVSS/v3-dir-a/pool-lock-req"
-	cvDirAPoolLockShareDomain    = "ARL-CV-sAPVSS/v3-dir-a/pool-lock-share"
-	cvDirAPoolCertDomain         = "ARL-CV-sAPVSS/v3-dir-a/pool-cert"
-	cvDirAPoolCertReqDomain      = "ARL-CV-sAPVSS/v3-dir-a/pool-cert-req"
-	cvDirAPoolCertShareDomain    = "ARL-CV-sAPVSS/v3-dir-a/pool-cert-share"
-	cvDirAFreezeEchoDomain       = "ARL-CV-sAPVSS/v3-dir-a/freeze-echo"
-	cvDirAPermCoinDomain         = "ARL-CV-sAPVSS/v3-dir-a/perm-coin"
-	cvDirAPermCoinShareDomain    = "ARL-CV-sAPVSS/v3-dir-a/perm-coin-share"
-	cvDirAPermShuffleDomain      = "ARL-CV-sAPVSS/v3-dir-a/perm-shuffle"
-	cvDirASelectedDealersDomain  = "ARL-CV-sAPVSS/v3-dir-a/selected-dealers"
-	cvDirASelectionDigestDomain  = "ARL-CV-sAPVSS/v3-dir-a/selection-digest"
-	cvDirAAggReqDomain           = "ARL-CV-sAPVSS/v3-dir-a/agg-req"
-	cvDirAAggShareDomain         = "ARL-CV-sAPVSS/v3-dir-a/agg-share"
-	cvDirAAgreementObjectDomain  = "ARL-CV-sAPVSS/v3-dir-a/agreement-object"
-	cvDirAMVBAInstanceScalar     = "cv-v3-dir-a-scalar-agreement"
-	cvDirAMaxPoolCertBytes       = 4096
-	cvDirAMaxPermCoinShareBytes  = 4096
-	cvDirAMaxAggObjectBytes      = 64 << 10
+	cvDirACompLockDomain        = "ARL-CV-sAPVSS/v3-dir-a/comp-lock"
+	cvDirAPullLocksDomain       = "ARL-CV-sAPVSS/v3-dir-a/pull-locks"
+	cvDirAPushLocksDomain       = "ARL-CV-sAPVSS/v3-dir-a/push-locks"
+	cvDirAPoolDigestDomain      = "ARL-CV-sAPVSS/v3-dir-a/pool-digest"
+	cvDirAPoolLockDomain        = "ARL-CV-sAPVSS/v3-dir-a/pool-lock"
+	cvDirAPoolLockReqDomain     = "ARL-CV-sAPVSS/v3-dir-a/pool-lock-req"
+	cvDirAPoolLockShareDomain   = "ARL-CV-sAPVSS/v3-dir-a/pool-lock-share"
+	cvDirAPoolCertDomain        = "ARL-CV-sAPVSS/v3-dir-a/pool-cert"
+	cvDirAPoolCertReqDomain     = "ARL-CV-sAPVSS/v3-dir-a/pool-cert-req"
+	cvDirAPoolCertShareDomain   = "ARL-CV-sAPVSS/v3-dir-a/pool-cert-share"
+	cvDirAFreezeEchoDomain      = "ARL-CV-sAPVSS/v3-dir-a/freeze-echo"
+	cvDirAPermCoinDomain        = "ARL-CV-sAPVSS/v3-dir-a/perm-coin"
+	cvDirAPermCoinShareDomain   = "ARL-CV-sAPVSS/v3-dir-a/perm-coin-share"
+	cvDirAPermShuffleDomain     = "ARL-CV-sAPVSS/v3-dir-a/perm-shuffle"
+	cvDirASelectedDealersDomain = "ARL-CV-sAPVSS/v3-dir-a/selected-dealers"
+	cvDirASelectionDigestDomain = "ARL-CV-sAPVSS/v3-dir-a/selection-digest"
+	cvDirAAggReqDomain          = "ARL-CV-sAPVSS/v3-dir-a/agg-req"
+	cvDirAAggShareDomain        = "ARL-CV-sAPVSS/v3-dir-a/agg-share"
+	cvDirAAgreementObjectDomain = "ARL-CV-sAPVSS/v3-dir-a/agreement-object"
+	cvDirAMVBAInstanceScalar    = "cv-v3-dir-a-scalar-agreement"
+	cvDirAMaxPoolCertBytes      = 4096
+	cvDirAMaxPermCoinShareBytes = 4096
+	cvDirAMaxAggObjectBytes     = 64 << 10
 )
 
 func cvDirAEncodePoolBitmap(oldRoster []int, dealers []int) ([]byte, error) {

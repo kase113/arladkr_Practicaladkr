@@ -209,13 +209,6 @@ func cvVerifyAPVSSScalar(
 	return cvVerifyAPVSSModeScalar(leaf, expectedContext, receivers, validators, true)
 }
 
-func cvVerifyAPVSSAfterPointDecodingScalar(
-	leaf *cvLeafScalar, expectedContext *cvLeafContextScalar,
-	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
-) error {
-	return cvVerifyAPVSSModeScalar(leaf, expectedContext, receivers, validators, false)
-}
-
 func cvVerifyAPVSSModeScalar(
 	leaf *cvLeafScalar, expectedContext *cvLeafContextScalar,
 	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
@@ -280,12 +273,6 @@ func cvVerifyLeafStatementScalar(
 	leaf *cvLeafScalar, expectedContext *cvLeafContextScalar, receivers *cvReceiverKeyMaterialScalar,
 ) error {
 	return cvVerifyLeafStatementModeScalar(leaf, expectedContext, receivers, true)
-}
-
-func cvVerifyLeafStatementAfterPointDecodingScalar(
-	leaf *cvLeafScalar, expectedContext *cvLeafContextScalar, receivers *cvReceiverKeyMaterialScalar,
-) error {
-	return cvVerifyLeafStatementModeScalar(leaf, expectedContext, receivers, false)
 }
 
 func cvVerifyReceiverEvaluationsExactScalar(

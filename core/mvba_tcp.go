@@ -181,15 +181,15 @@ func newArladkrTCPHub(cfg Config, recv []chan dmvba.ReceivedMessage) (*arladkrTC
 	}
 
 	h := &arladkrTCPHub{
-		sid:       cfg.SID,
-		addrByID:  addrMap,
-		recv:      recv,
-		lnByID:    make(map[int]net.Listener, len(localIDs)),
-		lockPaths: make(map[int]string, len(localIDs)),
-		closed:    make(chan struct{}),
-		dialTO:    arlDurationFromEnv("RLADKR_MVBA_DIAL_TIMEOUT_MS", 3000*time.Millisecond),
-		writeTO:   arlDurationFromEnv("RLADKR_MVBA_WRITE_TIMEOUT_MS", 3000*time.Millisecond),
-		readTO:    arlDurationFromEnv("RLADKR_MVBA_READ_TIMEOUT_MS", defaultArlMVBAReadTimeout(n)),
+		sid:          cfg.SID,
+		addrByID:     addrMap,
+		recv:         recv,
+		lnByID:       make(map[int]net.Listener, len(localIDs)),
+		lockPaths:    make(map[int]string, len(localIDs)),
+		closed:       make(chan struct{}),
+		dialTO:       arlDurationFromEnv("RLADKR_MVBA_DIAL_TIMEOUT_MS", 3000*time.Millisecond),
+		writeTO:      arlDurationFromEnv("RLADKR_MVBA_WRITE_TIMEOUT_MS", 3000*time.Millisecond),
+		readTO:       arlDurationFromEnv("RLADKR_MVBA_READ_TIMEOUT_MS", defaultArlMVBAReadTimeout(n)),
 		retries:      arlIntFromEnv("RLADKR_MVBA_SEND_RETRIES", 15),
 		backoff:      arlDurationFromEnv("RLADKR_MVBA_RETRY_BACKOFF_MS", 120*time.Millisecond),
 		dialCooldown: arlDurationFromEnv("RLADKR_MVBA_DIAL_COOLDOWN_MS", 5000*time.Millisecond),
@@ -354,8 +354,7 @@ func (h *arladkrTCPHub) waitForPeers(ctx context.Context, timeout time.Duration)
 			reachableCh <- struct{}{}
 			continue
 		}
-		id, addr := id, addr
-		_ = id
+		addr := addr
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

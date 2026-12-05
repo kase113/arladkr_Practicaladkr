@@ -13,7 +13,6 @@ import (
 
 const (
 	cvDirAMaterializeWorkers = 2
-	cvDirAPrefetchLookahead  = 4
 	cvDirAPrefixBatchCap     = 16
 	cvDirAPullLocksCooldown  = 150 * time.Millisecond
 )
@@ -117,14 +116,13 @@ type cvDirAServiceScalar struct {
 	compCache    map[string]*cvDirACompCacheEntry
 	compInFlight map[string]*cvDirACompInFlight
 
-	prePermAggReqs  map[string]*cvDirAAggQueueItem
-	aggQueue        cvDirAAggHeap
-	aggQueueByPool  map[string]*cvDirAAggQueueItem
-	aggWakeCh       chan struct{}
-	aggMatCache     map[string]*cvDirAMatResult
-	aggMatInFlight  map[string]*cvDirAMatInFlight
-	aggSharesByKey  map[string]map[int][]byte
-	aggHeadersByKey map[string]cvAggregateHeaderScalar
+	prePermAggReqs map[string]*cvDirAAggQueueItem
+	aggQueue       cvDirAAggHeap
+	aggQueueByPool map[string]*cvDirAAggQueueItem
+	aggWakeCh      chan struct{}
+	aggMatCache    map[string]*cvDirAMatResult
+	aggMatInFlight map[string]*cvDirAMatInFlight
+	aggSharesByKey map[string]map[int][]byte
 
 	aggDone       *cvDirAAgreementObjectScalar
 	aggDoneWire   []byte
@@ -135,7 +133,7 @@ type cvDirAServiceScalar struct {
 }
 
 func newCVDirAServiceScalar(
-	parentCtx context.Context, oldService *cvAPDBNetworkServiceScalar, leafMaterial *cvBuiltLeafMaterialScalar,
+	parentCtx context.Context, oldService *cvAPDBNetworkServiceScalar,
 ) *cvDirAServiceScalar {
 	ctx, cancel := context.WithCancel(parentCtx)
 	s := &cvDirAServiceScalar{
@@ -167,13 +165,9 @@ func newCVDirAServiceScalar(
 		aggMatCache:         make(map[string]*cvDirAMatResult, 8),
 		aggMatInFlight:      make(map[string]*cvDirAMatInFlight, 8),
 		aggSharesByKey:      make(map[string]map[int][]byte, 8),
-		aggHeadersByKey:     make(map[string]cvAggregateHeaderScalar, 8),
 		aggDoneReady:        make(chan struct{}),
 	}
 	heap.Init(&s.aggQueue)
-	if leafMaterial != nil && leafMaterial.leaf != nil {
-		_ = leafMaterial // pre-populated after APDB lock in DisperseOwnComponent
-	}
 	for w := 0; w < cvDirAMaterializeWorkers; w++ {
 		s.wg.Add(1)
 		go s.runMaterializeWorker()
@@ -536,8 +530,7 @@ func (s *cvDirAServiceScalar) handlePoolCertReq(msg Message) {
 		s.mu.Unlock()
 		return
 	}
-	if reservedKey, reserved := s.poolCertReserved[req.ProposerID]; reserved {
-		_ = reservedKey
+	if _, reserved := s.poolCertReserved[req.ProposerID]; reserved {
 		s.mu.Unlock()
 		return
 	}
@@ -820,7 +813,6 @@ func (s *cvDirAServiceScalar) runMaterializeWorker() {
 	defer s.wg.Done()
 	for {
 		var item *cvDirAAggQueueItem
-		var doneWire []byte
 		s.mu.Lock()
 		for {
 			if s.ctx.Err() != nil {
@@ -828,9 +820,7 @@ func (s *cvDirAServiceScalar) runMaterializeWorker() {
 				return
 			}
 			if s.aggDone != nil {
-				doneWire = append([]byte(nil), s.aggDoneWire...)
 				s.mu.Unlock()
-				_ = doneWire
 				return
 			}
 			if s.permRank != nil && s.aggQueue.Len() > 0 {
@@ -1272,10 +1262,8 @@ func (s *cvDirAServiceScalar) SelectPrefix(ctx context.Context, bitmap []byte) (
 	for pos := 0; pos < len(ordered); {
 		remainingNeeded := s.params.componentCount - len(selectedLeaves)
 		waveSize := remainingNeeded
-		if waveSize > cvDirAPrefetchLookahead {
-			if waveSize > cvDirAPrefixBatchCap {
-				waveSize = cvDirAPrefixBatchCap
-			}
+		if waveSize > cvDirAPrefixBatchCap {
+			waveSize = cvDirAPrefixBatchCap
 		}
 		if pos+waveSize > len(ordered) {
 			waveSize = len(ordered) - pos
@@ -1458,7 +1446,6 @@ func (s *cvDirAServiceScalar) ingestAggShare(from int, shareMsg cvDirAAggShareSc
 	if sharesMap == nil {
 		sharesMap = make(map[int][]byte, len(s.oldService.cfg.OldRoster))
 		s.aggSharesByKey[key] = sharesMap
-		s.aggHeadersByKey[key] = shareMsg.Header
 	}
 	if _, exists := sharesMap[from]; !exists {
 		sharesMap[from] = append([]byte(nil), shareMsg.Share...)
@@ -1799,7 +1786,6 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 	}
 
 	// Phase A.3: Shared prefix self-materialization on the lowest-pi-rank certified pool.
-	lastSentPool := -1
 	for {
 		if _, done := s.getAggDoneWire(); done != nil {
 			return done, nil
@@ -1831,8 +1817,6 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 					}
 				}
 			}
-			lastSentPool = bestEcho.ProposerID
-			_ = lastSentPool
 		}
 
 		timer := time.NewTimer(250 * time.Millisecond)
@@ -1952,7 +1936,7 @@ func RunCVEpochDirectionAScalar(ctx context.Context, cfg Config) (*EpochResult, 
 	}
 	defer receiverService.Close()
 
-	dirA := newCVDirAServiceScalar(ctx, oldService, nil)
+	dirA := newCVDirAServiceScalar(ctx, oldService)
 	oldService.setDirAHandlerScalar(dirA.handleMessage)
 	defer dirA.Close()
 
@@ -2100,7 +2084,7 @@ func RunCVEpochDirectionAScalar(ctx context.Context, cfg Config) (*EpochResult, 
 		CVBlindingGroupDecryptionLatency: recvMetrics.blindingGroupDecryptionLatency,
 		CVNewAggregateRecoveryLatency:    recvMetrics.newAggregateRecoveryLatency,
 		TotalSentBytes:                   totalSent, TotalRecvBytes: totalRecv,
-		PhaseSentBytes:                   phaseSent, PhaseRecvBytes: phaseRecv,
-		PerNode:                          []NodeOutput{{NodeID: localOld, DecidedSet: selectedDealers, Latency: time.Since(started)}},
+		PhaseSentBytes: phaseSent, PhaseRecvBytes: phaseRecv,
+		PerNode: []NodeOutput{{NodeID: localOld, DecidedSet: selectedDealers, Latency: time.Since(started)}},
 	}, nil
 }

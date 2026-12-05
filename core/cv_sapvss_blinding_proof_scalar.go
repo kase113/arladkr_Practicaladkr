@@ -138,13 +138,6 @@ func cvVerifyBlindingScalar(
 	return cvVerifyBlindingModeScalar(context, dealerID, offers, receiverPublicKeys, proof, true)
 }
 
-func cvVerifyBlindingAfterPointDecodingScalar(
-	context *cvLeafContextScalar, dealerID int, offers []*cvReceiverLaneOfferScalar,
-	receiverPublicKeys []bls12381.G1Affine, proof *cvBlindingProofScalar,
-) error {
-	return cvVerifyBlindingModeScalar(context, dealerID, offers, receiverPublicKeys, proof, false)
-}
-
 func cvVerifyBlindingModeScalar(
 	context *cvLeafContextScalar, dealerID int, offers []*cvReceiverLaneOfferScalar,
 	receiverPublicKeys []bls12381.G1Affine, proof *cvBlindingProofScalar, validatePoints bool,

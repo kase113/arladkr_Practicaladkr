@@ -41,9 +41,11 @@ type apvssCompactRangeProof struct {
 }
 
 type apvssCompactRangeGenerators struct {
-	g []bls12381.G1Affine
-	h []bls12381.G1Affine
-	u bls12381.G1Affine
+	g    []bls12381.G1Affine
+	h    []bls12381.G1Affine
+	u    bls12381.G1Affine
+	gSum bls12381.G1Affine
+	hSum bls12381.G1Affine
 }
 
 var apvssCompactRangeGeneratorCache sync.Map
@@ -108,6 +110,18 @@ func apvssCompactRangeGeneratorsFor(size int) (*apvssCompactRangeGenerators, err
 	if err != nil {
 		return nil, err
 	}
+	var gSumJac, hSumJac bls12381.G1Jac
+	gSumJac.FromAffine(&generators.g[0])
+	hSumJac.FromAffine(&generators.h[0])
+	for i := 1; i < size; i++ {
+		var gj, hj bls12381.G1Jac
+		gj.FromAffine(&generators.g[i])
+		hj.FromAffine(&generators.h[i])
+		gSumJac.AddAssign(&gj)
+		hSumJac.AddAssign(&hj)
+	}
+	generators.gSum.FromJacobian(&gSumJac)
+	generators.hSum.FromJacobian(&hSumJac)
 	actual, _ := apvssCompactRangeGeneratorCache.LoadOrStore(size, generators)
 	return actual.(*apvssCompactRangeGenerators), nil
 }
@@ -467,37 +481,69 @@ func apvssCompactRangeDelta(y, z fr.Element, paddedValues, bits, vectorSize int)
 	return first
 }
 
-func apvssVerifyCompactRange(
-	statement []byte,
-	commitments []bls12381.G1Affine,
-	proof *apvssCompactRangeProof,
-	bits int,
-) error {
+type apvssCompactRangeVerifyInput struct {
+	Statement   []byte
+	Commitments []bls12381.G1Affine
+	Proof       *apvssCompactRangeProof
+	Bits        int
+}
+
+type apvssCompactRangeCheck struct {
+	vectorSize     int
+	commitments    []bls12381.G1Affine
+	proof          *apvssCompactRangeProof
+	p              bls12381.G1Affine
+	deltaMinusTHat fr.Element
+	negTauX        fr.Element
+	x              fr.Element
+	xSquared       fr.Element
+	zPowers        []fr.Element
+	leftCoeffs     []fr.Element
+	rightCoeffs    []fr.Element
+	gWeights       []fr.Element
+	hWeights       []fr.Element
+	uWeight        fr.Element
+}
+
+func apvssRandomNonZeroFr() (fr.Element, error) {
+	for {
+		v, err := apvssRandomFr()
+		if err != nil {
+			return fr.Element{}, err
+		}
+		if !v.IsZero() {
+			return v, nil
+		}
+	}
+}
+
+func apvssPrepareCompactRangeVerification(input apvssCompactRangeVerifyInput) (*apvssCompactRangeCheck, error) {
+	statement, commitments, proof, bits := input.Statement, input.Commitments, input.Proof, input.Bits
 	if proof == nil || proof.valueCount != len(commitments) || proof.bits != bits {
-		return fmt.Errorf("invalid APVSS compact range proof shape")
+		return nil, fmt.Errorf("invalid APVSS compact range proof shape")
 	}
 	paddedValues, vectorSize, err := apvssCompactRangeDimensions(len(commitments), bits)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, point := range []*bls12381.G1Affine{&proof.a, &proof.s, &proof.t1, &proof.t2} {
 		if !cvValidG1(point, true) {
-			return fmt.Errorf("invalid APVSS compact range proof point")
+			return nil, fmt.Errorf("invalid APVSS compact range proof point")
 		}
 	}
 	baseTranscript, err := apvssCompactRangeBaseTranscript(statement, commitments, len(commitments), bits)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	firstMove := apvssCompactPointBytes(&proof.a, &proof.s)
 	y, err := apvssCompactChallenge(apvssCompactRangeDomain+"/y", baseTranscript, firstMove)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	yBytes := apvssCompactScalarBytes(&y)
 	z, err := apvssCompactChallenge(apvssCompactRangeDomain+"/z", baseTranscript, firstMove, yBytes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	secondMove := apvssCompactPointBytes(&proof.t1, &proof.t2)
 	x, err := apvssCompactChallenge(
@@ -505,36 +551,15 @@ func apvssVerifyCompactRange(
 		apvssCompactScalarBytes(&z), secondMove,
 	)
 	if err != nil {
-		return err
-	}
-	hBlind, err := cvPedersenBase()
-	if err != nil {
-		return err
-	}
-	left := cvPointSum(
-		pointPtr(cvPointTimes(&genG1, &proof.tHat)),
-		pointPtr(cvPointTimes(&hBlind, &proof.tauX)),
-	)
-	delta := apvssCompactRangeDelta(y, z, paddedValues, bits, vectorSize)
-	right := cvPointTimes(&genG1, &delta)
-	var zPower fr.Element
-	zPower.Mul(&z, &z)
-	for i := 0; i < paddedValues; i++ {
-		if i < len(commitments) {
-			right.Add(&right, pointPtr(cvPointTimes(&commitments[i], &zPower)))
-		}
-		zPower.Mul(&zPower, &z)
-	}
-	right.Add(&right, pointPtr(cvPointTimes(&proof.t1, &x)))
-	var xSquared fr.Element
-	xSquared.Mul(&x, &x)
-	right.Add(&right, pointPtr(cvPointTimes(&proof.t2, &xSquared)))
-	if !left.Equal(&right) {
-		return fmt.Errorf("invalid APVSS compact range polynomial commitment")
+		return nil, err
 	}
 	generators, err := apvssCompactRangeGeneratorsFor(vectorSize)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	hBlind, err := cvPedersenBase()
+	if err != nil {
+		return nil, err
 	}
 	w, err := apvssCompactChallenge(
 		apvssCompactRangeDomain+"/w",
@@ -545,45 +570,59 @@ func apvssVerifyCompactRange(
 		secondMove,
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	uPrime := cvPointTimes(&generators.u, &w)
-	yPowers := apvssCompactScalarPowers(y, vectorSize)
+
+	delta := apvssCompactRangeDelta(y, z, paddedValues, bits, vectorSize)
+	var deltaMinusTHat, negTauX, xSquared fr.Element
+	deltaMinusTHat.Sub(&delta, &proof.tHat)
+	negTauX.Neg(&proof.tauX)
+	xSquared.Mul(&x, &x)
+
+	zPowers := make([]fr.Element, len(commitments))
+	var zPower fr.Element
+	zPower.Mul(&z, &z)
+	for i := 0; i < paddedValues; i++ {
+		if i < len(commitments) {
+			zPowers[i] = zPower
+		}
+		zPower.Mul(&zPower, &z)
+	}
+
+	// Compute p directly over generators.gSum / generators.hSum and generators.h
+	// without materializing hPrime[i] = y^{-i}*H[i] per verification.
 	var yInverse fr.Element
 	yInverse.Inverse(&y)
 	yInversePowers := apvssCompactScalarPowers(yInverse, vectorSize)
-	hPrime := make([]bls12381.G1Affine, vectorSize)
-	for i := range hPrime {
-		hPrime[i] = cvPointTimes(&generators.h[i], &yInversePowers[i])
-	}
-	zTwo := make([]fr.Element, vectorSize)
+	hZTwoScaled := make([]fr.Element, vectorSize)
 	zPower.Mul(&z, &z)
 	for valueIndex := 0; valueIndex < paddedValues; valueIndex++ {
 		var two fr.Element
 		two.SetOne()
 		for bit := 0; bit < bits; bit++ {
 			index := valueIndex*bits + bit
-			zTwo[index].Mul(&zPower, &two)
+			var zTwoVal fr.Element
+			zTwoVal.Mul(&zPower, &two)
+			hZTwoScaled[index].Mul(&zTwoVal, &yInversePowers[index])
 			two.Double(&two)
 		}
 		zPower.Mul(&zPower, &z)
 	}
-	p := proof.a
-	p.Add(&p, pointPtr(cvPointTimes(&proof.s, &x)))
-	var minusZ fr.Element
+	var minusZ, minusMu, wTHat fr.Element
 	minusZ.Neg(&z)
-	gCoefficients := make([]fr.Element, vectorSize)
-	hCoefficients := make([]fr.Element, vectorSize)
-	for i := 0; i < vectorSize; i++ {
-		gCoefficients[i].Set(&minusZ)
-		hCoefficients[i].Mul(&z, &yPowers[i]).Add(&hCoefficients[i], &zTwo[i])
-	}
-	p.Add(&p, pointPtr(apvssCompactPointSum(generators.g, gCoefficients)))
-	p.Add(&p, pointPtr(apvssCompactPointSum(hPrime, hCoefficients)))
-	var minusMu fr.Element
 	minusMu.Neg(&proof.mu)
-	p.Add(&p, pointPtr(cvPointTimes(&hBlind, &minusMu)))
-	p.Add(&p, pointPtr(cvPointTimes(&uPrime, &proof.tHat)))
+	wTHat.Mul(&w, &proof.tHat)
+	p := apvssCompactPointSum(
+		[]bls12381.G1Affine{proof.a, proof.s, generators.gSum, generators.hSum, hBlind, generators.u},
+		[]fr.Element{fr.One(), x, minusZ, z, minusMu, wTHat},
+	)
+	pHPart := apvssCompactPointSum(generators.h, hZTwoScaled)
+	p.Add(&p, &pHPart)
+
+	rounds := len(proof.inner.left)
+	if rounds != len(proof.inner.right) || 1<<uint(rounds) != vectorSize {
+		return nil, fmt.Errorf("invalid APVSS inner-product proof shape")
+	}
 	innerPrefix := cvTranscriptBytes(
 		baseTranscript,
 		firstMove,
@@ -592,10 +631,245 @@ func apvssVerifyCompactRange(
 		secondMove,
 		apvssCompactPointBytes(&p),
 	)
-	if err := apvssVerifyCompactInnerProduct(innerPrefix, generators.g, hPrime, uPrime, p, &proof.inner); err != nil {
-		return fmt.Errorf("invalid APVSS compact range inner product: %w", err)
+	transcript := append([]byte(nil), innerPrefix...)
+	inverseChallenges := make([]fr.Element, rounds)
+	leftCoeffs := make([]fr.Element, rounds)
+	rightCoeffs := make([]fr.Element, rounds)
+	for round := 0; round < rounds; round++ {
+		left, right := &proof.inner.left[round], &proof.inner.right[round]
+		if !cvValidG1(left, true) || !cvValidG1(right, true) {
+			return nil, fmt.Errorf("invalid APVSS inner-product point %d", round)
+		}
+		roundPoints := apvssCompactPointBytes(left, right)
+		chal, err := apvssCompactInnerChallenge(transcript, round, left, right)
+		if err != nil {
+			return nil, err
+		}
+		transcript = cvTranscriptBytes(transcript, roundPoints)
+		inverseChallenges[round].Inverse(&chal)
+		leftCoeffs[round].Mul(&chal, &chal)
+		rightCoeffs[round].Mul(&inverseChallenges[round], &inverseChallenges[round])
+	}
+
+	sProd := make([]fr.Element, vectorSize)
+	sProd[0].SetOne()
+	for round := 0; round < rounds; round++ {
+		sProd[0].Mul(&sProd[0], &inverseChallenges[round])
+	}
+	for round := rounds - 1; round >= 0; round-- {
+		stride := 1 << uint(rounds-1-round)
+		c2 := leftCoeffs[round]
+		for j := 0; j < stride; j++ {
+			sProd[j+stride].Mul(&sProd[j], &c2)
+		}
+	}
+	var negA, negB, uWeight fr.Element
+	negA.Neg(&proof.inner.a)
+	negB.Neg(&proof.inner.b)
+	uWeight.Mul(&negA, &proof.inner.b).Mul(&uWeight, &w)
+	gWeights := make([]fr.Element, vectorSize)
+	hWeights := make([]fr.Element, vectorSize)
+	for i := 0; i < vectorSize; i++ {
+		gWeights[i].Mul(&negA, &sProd[i])
+		hWeights[i].Mul(&negB, &sProd[vectorSize-1-i]).Mul(&hWeights[i], &yInversePowers[i])
+	}
+
+	return &apvssCompactRangeCheck{
+		vectorSize:     vectorSize,
+		commitments:    commitments,
+		proof:          proof,
+		p:              p,
+		deltaMinusTHat: deltaMinusTHat,
+		negTauX:        negTauX,
+		x:              x,
+		xSquared:       xSquared,
+		zPowers:        zPowers,
+		leftCoeffs:     leftCoeffs,
+		rightCoeffs:    rightCoeffs,
+		gWeights:       gWeights,
+		hWeights:       hWeights,
+		uWeight:        uWeight,
+	}, nil
+}
+
+func apvssVerifyBatchCombinedMSM(checks []*apvssCompactRangeCheck) bool {
+	if len(checks) == 0 {
+		return true
+	}
+	maxVS := 0
+	extraCap := 0
+	for _, c := range checks {
+		if c.vectorSize > maxVS {
+			maxVS = c.vectorSize
+		}
+		extraCap += len(c.commitments) + 3 + 2*len(c.leftCoeffs)
+	}
+	generators, err := apvssCompactRangeGeneratorsFor(maxVS)
+	if err != nil {
+		return false
+	}
+	hBlind, err := cvPedersenBase()
+	if err != nil {
+		return false
+	}
+	aggG := make([]fr.Element, maxVS)
+	aggH := make([]fr.Element, maxVS)
+	var aggG1, aggHBlind, aggU fr.Element
+	extraPoints := make([]bls12381.G1Affine, 0, extraCap)
+	extraScalars := make([]fr.Element, 0, extraCap)
+
+	for _, c := range checks {
+		betaPoly, err := apvssRandomNonZeroFr()
+		if err != nil {
+			return false
+		}
+		betaIP := fr.One()
+		if len(checks) > 1 {
+			betaIP, err = apvssRandomNonZeroFr()
+			if err != nil {
+				return false
+			}
+		}
+
+		var term fr.Element
+		term.Mul(&betaPoly, &c.deltaMinusTHat)
+		aggG1.Add(&aggG1, &term)
+		term.Mul(&betaPoly, &c.negTauX)
+		aggHBlind.Add(&aggHBlind, &term)
+		for i := range c.commitments {
+			var s fr.Element
+			s.Mul(&betaPoly, &c.zPowers[i])
+			extraPoints = append(extraPoints, c.commitments[i])
+			extraScalars = append(extraScalars, s)
+		}
+		var sX, sX2 fr.Element
+		sX.Mul(&betaPoly, &c.x)
+		sX2.Mul(&betaPoly, &c.xSquared)
+		extraPoints = append(extraPoints, c.proof.t1, c.proof.t2)
+		extraScalars = append(extraScalars, sX, sX2)
+
+		extraPoints = append(extraPoints, c.p)
+		extraScalars = append(extraScalars, betaIP)
+		for r := range c.leftCoeffs {
+			var sL, sR fr.Element
+			sL.Mul(&betaIP, &c.leftCoeffs[r])
+			sR.Mul(&betaIP, &c.rightCoeffs[r])
+			extraPoints = append(extraPoints, c.proof.inner.left[r], c.proof.inner.right[r])
+			extraScalars = append(extraScalars, sL, sR)
+		}
+		for i := 0; i < c.vectorSize; i++ {
+			var tG, tH fr.Element
+			tG.Mul(&betaIP, &c.gWeights[i])
+			tH.Mul(&betaIP, &c.hWeights[i])
+			aggG[i].Add(&aggG[i], &tG)
+			aggH[i].Add(&aggH[i], &tH)
+		}
+		term.Mul(&betaIP, &c.uWeight)
+		aggU.Add(&aggU, &term)
+	}
+
+	points := make([]bls12381.G1Affine, 0, 3+2*maxVS+len(extraPoints))
+	scalars := make([]fr.Element, 0, cap(points))
+	points = append(points, genG1, hBlind, generators.u)
+	scalars = append(scalars, aggG1, aggHBlind, aggU)
+	points = append(points, generators.g[:maxVS]...)
+	scalars = append(scalars, aggG...)
+	points = append(points, generators.h[:maxVS]...)
+	scalars = append(scalars, aggH...)
+	points = append(points, extraPoints...)
+	scalars = append(scalars, extraScalars...)
+	result := apvssCompactPointSum(points, scalars)
+	return result.IsInfinity()
+}
+
+func apvssVerifyCompactRangeCheck(check *apvssCompactRangeCheck) error {
+	if check == nil || !apvssVerifyBatchCombinedMSM([]*apvssCompactRangeCheck{check}) {
+		return fmt.Errorf("invalid APVSS compact range proof equation")
 	}
 	return nil
+}
+
+func apvssBatchVerifyCompactRanges(inputs []apvssCompactRangeVerifyInput) []error {
+	errs := make([]error, len(inputs))
+	if len(inputs) == 0 {
+		return errs
+	}
+	checks := make([]*apvssCompactRangeCheck, len(inputs))
+	workers := cvLeafVerifyWorkers(len(inputs))
+	var wg sync.WaitGroup
+	jobs := make(chan int, len(inputs))
+	for i := range inputs {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				c, err := apvssPrepareCompactRangeVerification(inputs[idx])
+				if err != nil {
+					errs[idx] = err
+				} else {
+					checks[idx] = c
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	validIndices := make([]int, 0, len(inputs))
+	for i, c := range checks {
+		if c != nil {
+			validIndices = append(validIndices, i)
+		}
+	}
+	if len(validIndices) == 0 {
+		return errs
+	}
+	if len(validIndices) == 1 {
+		idx := validIndices[0]
+		errs[idx] = apvssVerifyCompactRangeCheck(checks[idx])
+		return errs
+	}
+
+	var verifySlice func(indices []int)
+	verifySlice = func(indices []int) {
+		batch := make([]*apvssCompactRangeCheck, len(indices))
+		for k, idx := range indices {
+			batch[k] = checks[idx]
+		}
+		if apvssVerifyBatchCombinedMSM(batch) {
+			return
+		}
+		if len(indices) == 1 {
+			errs[indices[0]] = fmt.Errorf("invalid APVSS compact range batch item")
+			return
+		}
+		mid := len(indices) / 2
+		verifySlice(indices[:mid])
+		verifySlice(indices[mid:])
+	}
+	verifySlice(validIndices)
+	return errs
+}
+
+func apvssVerifyCompactRange(
+	statement []byte,
+	commitments []bls12381.G1Affine,
+	proof *apvssCompactRangeProof,
+	bits int,
+) error {
+	check, err := apvssPrepareCompactRangeVerification(apvssCompactRangeVerifyInput{
+		Statement:   statement,
+		Commitments: commitments,
+		Proof:       proof,
+		Bits:        bits,
+	})
+	if err != nil {
+		return err
+	}
+	return apvssVerifyCompactRangeCheck(check)
 }
 
 func apvssCompactInnerChallenge(prefix []byte, round int, left, right *bls12381.G1Affine) (fr.Element, error) {

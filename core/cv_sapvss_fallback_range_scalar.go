@@ -108,13 +108,13 @@ func cvVerifyFallbackRangeScalar(
 	)
 }
 
-func cvVerifyFallbackRangeAfterLinkScalar(
+func cvPrepareFallbackRangeAfterLinkScalar(
 	context *cvLeafContextScalar, dealerID int, offers []*cvReceiverLaneOfferScalar,
 	receiverPublicKeys []bls12381.G1Affine, linkProof *cvFallbackLinkProofScalar,
 	rangeProof *cvFallbackRangeProofScalar,
-) error {
+) (*apvssCompactRangeVerifyInput, error) {
 	if context == nil {
-		return fmt.Errorf("invalid CV V2 fallback-range proof")
+		return nil, fmt.Errorf("invalid CV V2 fallback-range proof")
 	}
 	chunks, err := cvChunkCount(context.Profile)
 	total := len(offers) * chunks
@@ -122,17 +122,34 @@ func cvVerifyFallbackRangeAfterLinkScalar(
 		dealerID < 0 || len(offers) == 0 || len(offers) != len(receiverPublicKeys) ||
 		!cvValidFallbackLinkProofShapeAfterValidationScalar(linkProof, total, len(offers)) ||
 		rangeProof.proof.valueCount != total || rangeProof.proof.bits != int(context.Profile.chunkBits) {
-		return fmt.Errorf("invalid CV V2 fallback-range proof")
+		return nil, fmt.Errorf("invalid CV V2 fallback-range proof")
 	}
 	statement, err := cvFallbackRangeStatementAfterValidationScalar(
 		context, dealerID, offers, receiverPublicKeys, linkProof,
 	)
 	if err != nil {
+		return nil, err
+	}
+	return &apvssCompactRangeVerifyInput{
+		Statement:   statement,
+		Commitments: linkProof.DigitCommitments,
+		Proof:       rangeProof.proof,
+		Bits:        int(context.Profile.chunkBits),
+	}, nil
+}
+
+func cvVerifyFallbackRangeAfterLinkScalar(
+	context *cvLeafContextScalar, dealerID int, offers []*cvReceiverLaneOfferScalar,
+	receiverPublicKeys []bls12381.G1Affine, linkProof *cvFallbackLinkProofScalar,
+	rangeProof *cvFallbackRangeProofScalar,
+) error {
+	input, err := cvPrepareFallbackRangeAfterLinkScalar(
+		context, dealerID, offers, receiverPublicKeys, linkProof, rangeProof,
+	)
+	if err != nil {
 		return err
 	}
-	if err := apvssVerifyCompactRange(
-		statement, linkProof.DigitCommitments, rangeProof.proof, int(context.Profile.chunkBits),
-	); err != nil {
+	if err := apvssVerifyCompactRange(input.Statement, input.Commitments, input.Proof, input.Bits); err != nil {
 		return fmt.Errorf("invalid CV V2 aggregated fallback range: %w", err)
 	}
 	return nil

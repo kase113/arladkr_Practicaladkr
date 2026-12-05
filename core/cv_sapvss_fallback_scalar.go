@@ -50,16 +50,16 @@ func cvVerifyFallbackEvidenceAfterPointDecodingScalar(
 	return cvVerifyFallbackEvidenceModeScalar(context, dealerID, offers, receiverPublicKeys, evidence, false)
 }
 
-func cvVerifyFallbackEvidenceModeScalar(
+func cvVerifyFallbackEvidenceDeferRangeModeScalar(
 	context *cvLeafContextScalar, dealerID int, offers []*cvReceiverLaneOfferScalar,
 	receiverPublicKeys []bls12381.G1Affine, evidence *cvFallbackEvidenceScalar, validatePoints bool,
-) error {
+) (*apvssCompactRangeVerifyInput, error) {
 	if evidence == nil || len(evidence.ReceiverIndices) != len(offers) {
-		return fmt.Errorf("invalid CV V2 fallback evidence")
+		return nil, fmt.Errorf("invalid CV V2 fallback evidence")
 	}
 	for i := range offers {
 		if offers[i] == nil || evidence.ReceiverIndices[i] != offers[i].ReceiverIndex {
-			return fmt.Errorf("CV V2 fallback evidence receiver mismatch")
+			return nil, fmt.Errorf("CV V2 fallback evidence receiver mismatch")
 		}
 	}
 	var linkErr error
@@ -71,11 +71,27 @@ func cvVerifyFallbackEvidenceModeScalar(
 		)
 	}
 	if linkErr != nil {
-		return linkErr
+		return nil, linkErr
 	}
-	return cvVerifyFallbackRangeAfterLinkScalar(
+	return cvPrepareFallbackRangeAfterLinkScalar(
 		context, dealerID, offers, receiverPublicKeys, &evidence.Link, &evidence.Range,
 	)
+}
+
+func cvVerifyFallbackEvidenceModeScalar(
+	context *cvLeafContextScalar, dealerID int, offers []*cvReceiverLaneOfferScalar,
+	receiverPublicKeys []bls12381.G1Affine, evidence *cvFallbackEvidenceScalar, validatePoints bool,
+) error {
+	input, err := cvVerifyFallbackEvidenceDeferRangeModeScalar(
+		context, dealerID, offers, receiverPublicKeys, evidence, validatePoints,
+	)
+	if err != nil {
+		return err
+	}
+	if err := apvssVerifyCompactRange(input.Statement, input.Commitments, input.Proof, input.Bits); err != nil {
+		return fmt.Errorf("invalid CV V2 aggregated fallback range: %w", err)
+	}
+	return nil
 }
 
 func cvFallbackEvidenceScalarCanonicalBytes(evidence *cvFallbackEvidenceScalar, context *cvLeafContextScalar) ([]byte, error) {

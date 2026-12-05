@@ -221,55 +221,59 @@ func cvVerifyAPVSSModeScalar(
 	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
 	validatePoints bool,
 ) error {
+	_, err := cvVerifyAPVSSCoreModeScalar(leaf, expectedContext, receivers, validators, validatePoints, false)
+	return err
+}
+
+func cvVerifyAPVSSCoreModeScalar(
+	leaf *cvLeafScalar, expectedContext *cvLeafContextScalar,
+	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
+	validatePoints, deferRange bool,
+) (*apvssCompactRangeVerifyInput, error) {
 	if leaf == nil {
-		return fmt.Errorf("nil CV V2 leaf")
+		return nil, fmt.Errorf("nil CV V2 leaf")
 	}
-	var statementErr error
-	if validatePoints {
-		statementErr = cvVerifyLeafStatementScalar(leaf, expectedContext, receivers)
-	} else {
-		statementErr = cvVerifyLeafStatementAfterPointDecodingScalar(leaf, expectedContext, receivers)
-	}
+	rangeInput, statementErr := cvVerifyLeafStatementCoreModeScalar(leaf, expectedContext, receivers, validatePoints, deferRange)
 	if statementErr != nil {
-		return statementErr
+		return nil, statementErr
 	}
 	if err := cvValidateValidatorMaterialForLeafScalar(expectedContext, validators); err != nil {
-		return err
+		return nil, err
 	}
 	dealerIndex, ok := validators.memberIndex[leaf.DealerID]
 	if !ok {
-		return fmt.Errorf("CV V2 dealer is outside validator registry")
+		return nil, fmt.Errorf("CV V2 dealer is outside validator registry")
 	}
 	statement := leaf.decodeVerifiedStatement
 	if statement == nil {
 		unsigned, err := cvLeafScalarUnsignedCanonicalBytesAfterValidation(leaf, receivers)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		statement = hashBytes([]byte(cvDealerSignatureDomainScalar), unsigned)
 	}
 	if !cvVerifyValidatorSignatureScalar(
 		&validators.publicKeys[dealerIndex], cvDealerSignatureDomainScalar, statement, leaf.DealerSignature,
 	) {
-		return fmt.Errorf("invalid CV V2 dealer signature")
+		return nil, fmt.Errorf("invalid CV V2 dealer signature")
 	}
 	if leaf.decodeCanonicalVerified {
 		// The decode path already proved the full wire canonical and derived
 		// the digest from it; re-encoding megabytes per leaf is pure overhead.
 		if len(leaf.Digest) != 32 {
-			return fmt.Errorf("invalid CV V2 leaf digest")
+			return nil, fmt.Errorf("invalid CV V2 leaf digest")
 		}
-		return nil
+		return rangeInput, nil
 	}
 	wire, err := cvLeafScalarCanonicalBytesAfterValidation(leaf, receivers, validators)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	expectedDigest := hashBytes([]byte(cvLeafDigestDomainScalar), wire)
 	if len(leaf.Digest) != 32 || !bytes.Equal(leaf.Digest, expectedDigest) {
-		return fmt.Errorf("invalid CV V2 leaf digest")
+		return nil, fmt.Errorf("invalid CV V2 leaf digest")
 	}
-	return nil
+	return rangeInput, nil
 }
 
 func cvVerifyLeafStatementScalar(
@@ -538,22 +542,30 @@ func cvVerifyLeafStatementModeScalar(
 	leaf *cvLeafScalar, expectedContext *cvLeafContextScalar, receivers *cvReceiverKeyMaterialScalar,
 	validatePoints bool,
 ) error {
+	_, err := cvVerifyLeafStatementCoreModeScalar(leaf, expectedContext, receivers, validatePoints, false)
+	return err
+}
+
+func cvVerifyLeafStatementCoreModeScalar(
+	leaf *cvLeafScalar, expectedContext *cvLeafContextScalar, receivers *cvReceiverKeyMaterialScalar,
+	validatePoints, deferRange bool,
+) (*apvssCompactRangeVerifyInput, error) {
 	if leaf == nil || expectedContext == nil || leaf.DealerID < 0 ||
 		len(leaf.CoefficientCommitments) != expectedContext.SharingDegree+1 ||
 		len(leaf.Receivers) != len(expectedContext.NewRoster) ||
 		cvValidateReceiverMaterialForLeafScalar(expectedContext, receivers) != nil {
-		return fmt.Errorf("invalid CV V2 leaf statement")
+		return nil, fmt.Errorf("invalid CV V2 leaf statement")
 	}
 	expectedContextWire, err := cvLeafContextScalarCanonicalBytes(expectedContext)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	actualContextWire, err := cvLeafContextScalarCanonicalBytes(&leaf.Context)
 	if err != nil || !bytes.Equal(actualContextWire, expectedContextWire) {
-		return fmt.Errorf("CV V2 leaf context mismatch")
+		return nil, fmt.Errorf("CV V2 leaf context mismatch")
 	}
 	if !cvMemberInRosterScalar(leaf.DealerID, expectedContext.OldRoster) {
-		return fmt.Errorf("CV V2 leaf dealer is outside old roster")
+		return nil, fmt.Errorf("CV V2 leaf dealer is outside old roster")
 	}
 	var coreErr error
 	if validatePoints {
@@ -564,10 +576,10 @@ func cvVerifyLeafStatementModeScalar(
 		)
 	}
 	if coreErr != nil {
-		return coreErr
+		return nil, coreErr
 	}
 	if err := cvValidateEvidencePartitionScalar(expectedContext, &leaf.Partition); err != nil {
-		return err
+		return nil, err
 	}
 	fallbackSet := make(map[int]struct{}, len(leaf.Partition.FallbackReceiverIndices))
 	for _, index := range leaf.Partition.FallbackReceiverIndices {
@@ -583,26 +595,26 @@ func cvVerifyLeafStatementModeScalar(
 		receiver := &leaf.Receivers[i]
 		expectedID := expectedContext.NewRoster[i]
 		if receiver.Offer.ReceiverID != expectedID || receiver.Offer.ReceiverIndex != i+1 {
-			return fmt.Errorf("invalid CV V2 leaf receiver ordering")
+			return nil, fmt.Errorf("invalid CV V2 leaf receiver ordering")
 		}
 		evaluations[i] = receiver.Offer.Evaluation
 	}
 	if err := cvVerifyReceiverEvaluationsBatchScalar(
 		expectedContext, leaf.DealerID, leaf.CoefficientCommitments, evaluations, validatePoints,
 	); err != nil {
-		return err
+		return nil, err
 	}
 	for i := range leaf.Receivers {
 		receiver := &leaf.Receivers[i]
 		if _, isFallback := fallbackSet[i+1]; isFallback {
 			if receiver.ACK != nil {
-				return fmt.Errorf("CV V2 fallback receiver also carries ACK evidence")
+				return nil, fmt.Errorf("CV V2 fallback receiver also carries ACK evidence")
 			}
 			fallbackOffers = append(fallbackOffers, &receiver.Offer)
 			fallbackKeys = append(fallbackKeys, receivers.encryptionPublicKeys[i])
 		} else {
 			if receiver.ACK == nil {
-				return fmt.Errorf("CV V2 ACK receiver is missing evidence")
+				return nil, fmt.Errorf("CV V2 ACK receiver is missing evidence")
 			}
 			ackOffers = append(ackOffers, &receiver.Offer)
 			ackKeys = append(ackKeys, receivers.encryptionPublicKeys[i])
@@ -610,12 +622,12 @@ func cvVerifyLeafStatementModeScalar(
 		}
 	}
 	if len(ackOffers) == 0 {
-		return fmt.Errorf("CV V2 leaf has no ACK receivers")
+		return nil, fmt.Errorf("CV V2 leaf has no ACK receivers")
 	}
 	if err := cvVerifyBlindingModeScalar(
 		expectedContext, leaf.DealerID, ackOffers, ackKeys, &leaf.BlindingProof, validatePoints,
 	); err != nil {
-		return err
+		return nil, err
 	}
 	for _, i := range ackReceiverIndices {
 		receiver := &leaf.Receivers[i]
@@ -623,29 +635,38 @@ func cvVerifyLeafStatementModeScalar(
 			expectedContext, leaf.DealerID, &receiver.Offer,
 			receivers.identityPublicKeys[i], receiver.ACK,
 		); err != nil {
-			return fmt.Errorf("invalid CV V2 receiver %d ACK: %w", i+1, err)
+			return nil, fmt.Errorf("invalid CV V2 receiver %d ACK: %w", i+1, err)
 		}
 	}
 	if len(fallbackOffers) == 0 {
 		if leaf.Fallback != nil {
-			return fmt.Errorf("all-ACK CV V2 leaf carries fallback evidence")
+			return nil, fmt.Errorf("all-ACK CV V2 leaf carries fallback evidence")
 		}
-	} else {
-		var fallbackErr error
-		if validatePoints {
-			fallbackErr = cvVerifyFallbackEvidenceScalar(
-				expectedContext, leaf.DealerID, fallbackOffers, fallbackKeys, leaf.Fallback,
-			)
-		} else {
-			fallbackErr = cvVerifyFallbackEvidenceAfterPointDecodingScalar(
-				expectedContext, leaf.DealerID, fallbackOffers, fallbackKeys, leaf.Fallback,
-			)
-		}
-		if fallbackErr != nil {
-			return fmt.Errorf("invalid CV V2 fallback evidence: %w", fallbackErr)
-		}
+		return nil, nil
 	}
-	return nil
+	if deferRange {
+		rangeInput, fallbackErr := cvVerifyFallbackEvidenceDeferRangeModeScalar(
+			expectedContext, leaf.DealerID, fallbackOffers, fallbackKeys, leaf.Fallback, validatePoints,
+		)
+		if fallbackErr != nil {
+			return nil, fmt.Errorf("invalid CV V2 fallback evidence: %w", fallbackErr)
+		}
+		return rangeInput, nil
+	}
+	var fallbackErr error
+	if validatePoints {
+		fallbackErr = cvVerifyFallbackEvidenceScalar(
+			expectedContext, leaf.DealerID, fallbackOffers, fallbackKeys, leaf.Fallback,
+		)
+	} else {
+		fallbackErr = cvVerifyFallbackEvidenceAfterPointDecodingScalar(
+			expectedContext, leaf.DealerID, fallbackOffers, fallbackKeys, leaf.Fallback,
+		)
+	}
+	if fallbackErr != nil {
+		return nil, fmt.Errorf("invalid CV V2 fallback evidence: %w", fallbackErr)
+	}
+	return nil, nil
 }
 
 func cvLeafScalarUnsignedCanonicalBytes(
@@ -861,6 +882,15 @@ func cvDecodeLeafScalarWithHints(
 	)
 }
 
+func cvDecodeLeafScalarDeferRangeWithHints(
+	wire, hints []byte, expectedContext *cvLeafContextScalar,
+	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
+) (*cvLeafScalar, *apvssCompactRangeVerifyInput, error) {
+	return cvDecodeLeafScalarSidechannelCore(
+		wire, newCVDecodeSidechannelHintsScalar(hints), expectedContext, receivers, validators, true,
+	)
+}
+
 // cvRecordLeafDeferredHintsScalar decodes exactly as consumers will and records
 // the uncompressed form of every deferred point in wire order. A nil result
 // means the decode rejected the wire, so no attachment is served.
@@ -879,6 +909,17 @@ func cvDecodeLeafScalarSidechannel(
 	wire []byte, side *cvDecodeSidechannelScalar, expectedContext *cvLeafContextScalar,
 	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
 ) (*cvLeafScalar, error) {
+	leaf, _, err := cvDecodeLeafScalarSidechannelCore(
+		wire, side, expectedContext, receivers, validators, false,
+	)
+	return leaf, err
+}
+
+func cvDecodeLeafScalarSidechannelCore(
+	wire []byte, side *cvDecodeSidechannelScalar, expectedContext *cvLeafContextScalar,
+	receivers *cvReceiverKeyMaterialScalar, validators *cvValidatorKeyMaterialScalar,
+	deferRange bool,
+) (*cvLeafScalar, *apvssCompactRangeVerifyInput, error) {
 	// A leaf decode always owns a sidechannel: with no hints it exists purely
 	// to collect every deferred point for one leaf-wide subgroup batch.
 	if side == nil {
@@ -889,24 +930,24 @@ func cvDecodeLeafScalarSidechannel(
 	r := newCVWireReader(wire)
 	domain, err := r.bytes(len(cvLeafWireDomainScalar))
 	if err != nil || !bytes.Equal(domain, []byte(cvLeafWireDomainScalar)) {
-		return nil, fmt.Errorf("invalid CV V2 leaf domain")
+		return nil, nil, fmt.Errorf("invalid CV V2 leaf domain")
 	}
 	unsigned, err := r.bytes(cvMaxLeafWireBytes)
 	if err != nil {
-		return nil, fmt.Errorf("invalid CV V2 unsigned leaf framing")
+		return nil, nil, fmt.Errorf("invalid CV V2 unsigned leaf framing")
 	}
 	signature, err := r.bytes(bls12381.SizeOfG1AffineCompressed)
 	if err != nil || len(signature) != bls12381.SizeOfG1AffineCompressed || r.reader.Len() != 0 {
-		return nil, fmt.Errorf("invalid CV V2 dealer signature framing")
+		return nil, nil, fmt.Errorf("invalid CV V2 dealer signature framing")
 	}
 	leaf, err := cvDecodeLeafScalarUnsignedSidechannel(unsigned, side, expectedContext, receivers)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// One leaf-wide subgroup batch replaces the per-section checks; the leaf
 	// is rejected here before any structure escapes to the caller.
 	if err := side.finishDeferredSubgroupBatch(); err != nil {
-		return nil, fmt.Errorf("invalid CV V2 leaf point: %w", err)
+		return nil, nil, fmt.Errorf("invalid CV V2 leaf point: %w", err)
 	}
 	leaf.DealerSignature = signature
 	leaf.Digest = hashBytes([]byte(cvLeafDigestDomainScalar), wire)
@@ -916,13 +957,14 @@ func cvDecodeLeafScalarSidechannel(
 	leaf.decodeVerifiedStatement = hashBytes([]byte(cvDealerSignatureDomainScalar), unsignedWire)
 	canonical, err := cvLeafScalarCanonicalBytesSized(leaf, receivers, validators, len(wire))
 	if err != nil || !bytes.Equal(canonical, wire) {
-		return nil, fmt.Errorf("non-canonical CV V2 leaf")
+		return nil, nil, fmt.Errorf("non-canonical CV V2 leaf")
 	}
 	leaf.decodeCanonicalVerified = true
-	if err := cvVerifyAPVSSAfterPointDecodingScalar(leaf, expectedContext, receivers, validators); err != nil {
-		return nil, err
+	rangeInput, err := cvVerifyAPVSSCoreModeScalar(leaf, expectedContext, receivers, validators, false, deferRange)
+	if err != nil {
+		return nil, nil, err
 	}
-	return leaf, nil
+	return leaf, rangeInput, nil
 }
 
 func cvDecodeLeafScalarUnsignedSidechannel(

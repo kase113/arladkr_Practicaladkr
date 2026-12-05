@@ -14,6 +14,7 @@ import (
 const (
 	cvDirAMaterializeWorkers = 2
 	cvDirAPrefetchLookahead  = 4
+	cvDirAPrefixBatchCap     = 16
 	cvDirAPullLocksCooldown  = 150 * time.Millisecond
 )
 
@@ -985,6 +986,270 @@ func (s *cvDirAServiceScalar) recoverAndVerifyComponentCached(
 	return entry, nil
 }
 
+func (s *cvDirAServiceScalar) recoverAndVerifyBatchCached(
+	ctx context.Context, dealers []int,
+) ([]*cvDirACompCacheEntry, error) {
+	results := make([]*cvDirACompCacheEntry, len(dealers))
+	if len(dealers) == 0 {
+		return results, nil
+	}
+
+	// Step 1: Collect CompLocks for the wave with one batched PULL_LOCKS call.
+	locks := make([]cvDirACompLockScalar, len(dealers))
+	for {
+		var missing []int
+		s.mu.Lock()
+		for i, dealerID := range dealers {
+			if cl, ok := s.compLocks[dealerID]; ok {
+				locks[i] = cl
+			} else {
+				missing = append(missing, dealerID)
+			}
+		}
+		notify := s.compLockNotify
+		s.mu.Unlock()
+		if len(missing) == 0 {
+			break
+		}
+		s.broadcastPullLocks(missing)
+		timer := time.NewTimer(cvDirAPullLocksCooldown)
+		select {
+		case <-ctx.Done():
+			_ = timer.Stop()
+			return nil, ctx.Err()
+		case <-s.ctx.Done():
+			_ = timer.Stop()
+			return nil, s.ctx.Err()
+		case <-notify:
+			_ = timer.Stop()
+		case <-timer.C:
+		}
+	}
+
+	// Step 2: Partition into CompCache hits, in-flight waiters, and new claims.
+	type waitJob struct {
+		idx      int
+		dealer   int
+		inFlight *cvDirACompInFlight
+	}
+	type claimJob struct {
+		idx          int
+		dealer       int
+		key          string
+		inFlight     *cvDirACompInFlight
+		leaf         *cvLeafScalar
+		pendingRange *apvssCompactRangeVerifyInput
+		entry        *cvDirACompCacheEntry
+		canceled     bool
+	}
+	var waiters []waitJob
+	var claims []*claimJob
+
+	s.mu.Lock()
+	for i, dealerID := range dealers {
+		key := cvDirACompCacheKey(dealerID, locks[i].Lock.Root)
+		if cached, ok := s.compCache[key]; ok {
+			results[i] = cached
+			continue
+		}
+		if inFlight, ok := s.compInFlight[key]; ok {
+			waiters = append(waiters, waitJob{idx: i, dealer: dealerID, inFlight: inFlight})
+			continue
+		}
+		inFlight := &cvDirACompInFlight{ready: make(chan struct{})}
+		s.compInFlight[key] = inFlight
+		claims = append(claims, &claimJob{
+			idx: i, dealer: dealerID, key: key, inFlight: inFlight,
+		})
+	}
+	s.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if committed || len(claims) == 0 {
+			return
+		}
+		s.mu.Lock()
+		for _, c := range claims {
+			if s.compInFlight[c.key] == c.inFlight {
+				delete(s.compInFlight, c.key)
+				close(c.inFlight.ready)
+			}
+		}
+		s.mu.Unlock()
+	}()
+
+	// Step 3: Parallel Stage 1 (APDB recovery + non-range leaf verification) + waiters.
+	var wg sync.WaitGroup
+	var waitErrMu sync.Mutex
+	var firstWaitErr error
+	recordWaitErr := func(err error) {
+		if err == nil {
+			return
+		}
+		waitErrMu.Lock()
+		if firstWaitErr == nil {
+			firstWaitErr = err
+		}
+		waitErrMu.Unlock()
+	}
+	for _, w := range waiters {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				recordWaitErr(ctx.Err())
+				return
+			case <-s.ctx.Done():
+				recordWaitErr(s.ctx.Err())
+				return
+			case <-w.inFlight.ready:
+			}
+			if w.inFlight.entry != nil {
+				results[w.idx] = w.inFlight.entry
+				return
+			}
+			entry, err := s.recoverAndVerifyComponentCached(ctx, w.dealer)
+			if err != nil {
+				recordWaitErr(err)
+				return
+			}
+			results[w.idx] = entry
+		}()
+	}
+
+	if len(claims) > 0 {
+		ioSem := make(chan struct{}, cvComponentRecoveryWorkers(len(claims)))
+		cpuSem := make(chan struct{}, cvLeafVerifyWorkers(len(claims)))
+		for _, c := range claims {
+			c := c
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case ioSem <- struct{}{}:
+				case <-ctx.Done():
+					c.canceled = true
+					return
+				case <-s.ctx.Done():
+					c.canceled = true
+					return
+				}
+				payload, hints, recErr := s.oldService.recoverComponentForPurpose(
+					ctx, &locks[c.idx].Lock, nil, cvRecoveryProposerCatalogScalar, c.dealer,
+				)
+				<-ioSem
+				if ctx.Err() != nil || s.ctx.Err() != nil {
+					c.canceled = true
+					return
+				}
+				if recErr != nil {
+					c.entry = &cvDirACompCacheEntry{valid: false}
+					return
+				}
+				select {
+				case cpuSem <- struct{}{}:
+				case <-ctx.Done():
+					c.canceled = true
+					return
+				case <-s.ctx.Done():
+					c.canceled = true
+					return
+				}
+				leaf, pendingRange, decErr := cvDecodeLeafScalarDeferRangeWithHints(
+					payload, hints, s.leafCtx, s.oldService.cfg.Receivers, s.oldService.cfg.Validators,
+				)
+				<-cpuSem
+				if decErr != nil || leaf == nil || leaf.DealerID != c.dealer {
+					c.entry = &cvDirACompCacheEntry{valid: false}
+					return
+				}
+				c.leaf = leaf
+				c.pendingRange = pendingRange
+				if pendingRange == nil {
+					c.entry = &cvDirACompCacheEntry{
+						valid:  true,
+						leaf:   leaf,
+						digest: append([]byte(nil), leaf.Digest...),
+					}
+				}
+			}()
+		}
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if s.ctx.Err() != nil {
+		return nil, s.ctx.Err()
+	}
+	if firstWaitErr != nil {
+		return nil, firstWaitErr
+	}
+
+	// Step 4: Stage 2 batched Bulletproof range verification across fallback leaves.
+	var rangeClaims []*claimJob
+	for _, c := range claims {
+		if c.canceled {
+			return nil, context.Canceled
+		}
+		if c.entry == nil && c.pendingRange != nil {
+			rangeClaims = append(rangeClaims, c)
+		}
+	}
+	if len(rangeClaims) == 1 {
+		c := rangeClaims[0]
+		in := c.pendingRange
+		if err := apvssVerifyCompactRange(in.Statement, in.Commitments, in.Proof, in.Bits); err != nil {
+			c.entry = &cvDirACompCacheEntry{valid: false}
+		} else {
+			c.entry = &cvDirACompCacheEntry{
+				valid:  true,
+				leaf:   c.leaf,
+				digest: append([]byte(nil), c.leaf.Digest...),
+			}
+		}
+	} else if len(rangeClaims) >= 2 {
+		batchInputs := make([]apvssCompactRangeVerifyInput, len(rangeClaims))
+		for i, c := range rangeClaims {
+			batchInputs[i] = *c.pendingRange
+		}
+		batchErrs := apvssBatchVerifyCompactRanges(batchInputs)
+		for i, c := range rangeClaims {
+			if batchErrs[i] != nil {
+				c.entry = &cvDirACompCacheEntry{valid: false}
+			} else {
+				c.entry = &cvDirACompCacheEntry{
+					valid:  true,
+					leaf:   c.leaf,
+					digest: append([]byte(nil), c.leaf.Digest...),
+				}
+			}
+		}
+	}
+
+	// Step 5: Commit claimed entries to CompCache and release in-flight waiters.
+	s.mu.Lock()
+	for _, c := range claims {
+		if c.entry == nil {
+			c.entry = &cvDirACompCacheEntry{valid: false}
+		}
+		s.compCache[c.key] = c.entry
+		c.inFlight.entry = c.entry
+		if s.compInFlight[c.key] == c.inFlight {
+			delete(s.compInFlight, c.key)
+			close(c.inFlight.ready)
+		}
+		results[c.idx] = c.entry
+	}
+	committed = true
+	s.mu.Unlock()
+	return results, nil
+}
+
 func (s *cvDirAServiceScalar) SelectPrefix(ctx context.Context, bitmap []byte) ([]*cvLeafScalar, []int, error) {
 	s.mu.Lock()
 	order := append([]int(nil), s.permOrder...)
@@ -1002,56 +1267,34 @@ func (s *cvDirAServiceScalar) SelectPrefix(ctx context.Context, bitmap []byte) (
 		return nil, nil, fmt.Errorf("Direction A pool has %d dealers, need %d", len(ordered), s.params.componentCount)
 	}
 
-	prefetchCtx, cancelPrefetch := context.WithCancel(ctx)
-	defer cancelPrefetch()
-
-	slots := make([]chan *cvDirACompCacheEntry, len(ordered))
-	nextLaunch := 0
-	launch := func(idx int) {
-		ch := make(chan *cvDirACompCacheEntry, 1)
-		slots[idx] = ch
-		dealer := ordered[idx]
-		go func() {
-			entry, err := s.recoverAndVerifyComponentCached(prefetchCtx, dealer)
-			if err != nil {
-				ch <- nil
-				return
-			}
-			ch <- entry
-		}()
-	}
-	initial := cvDirAPrefetchLookahead
-	if initial > len(ordered) {
-		initial = len(ordered)
-	}
-	for nextLaunch < initial {
-		launch(nextLaunch)
-		nextLaunch++
-	}
-
 	selectedLeaves := make([]*cvLeafScalar, 0, s.params.componentCount)
 	selectedDealers := make([]int, 0, s.params.componentCount)
-	for i := 0; i < len(ordered); i++ {
-		if nextLaunch < len(ordered) && i+cvDirAPrefetchLookahead >= nextLaunch {
-			launch(nextLaunch)
-			nextLaunch++
-		}
-		var entry *cvDirACompCacheEntry
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-s.ctx.Done():
-			return nil, nil, s.ctx.Err()
-		case entry = <-slots[i]:
-		}
-		if entry != nil && entry.valid && entry.leaf != nil {
-			selectedLeaves = append(selectedLeaves, entry.leaf)
-			selectedDealers = append(selectedDealers, ordered[i])
-			if len(selectedLeaves) == s.params.componentCount {
-				cancelPrefetch()
-				return selectedLeaves, selectedDealers, nil
+	for pos := 0; pos < len(ordered); {
+		remainingNeeded := s.params.componentCount - len(selectedLeaves)
+		waveSize := remainingNeeded
+		if waveSize > cvDirAPrefetchLookahead {
+			if waveSize > cvDirAPrefixBatchCap {
+				waveSize = cvDirAPrefixBatchCap
 			}
 		}
+		if pos+waveSize > len(ordered) {
+			waveSize = len(ordered) - pos
+		}
+		wave := ordered[pos : pos+waveSize]
+		entries, err := s.recoverAndVerifyBatchCached(ctx, wave)
+		if err != nil {
+			return nil, nil, err
+		}
+		for j, entry := range entries {
+			if entry != nil && entry.valid && entry.leaf != nil {
+				selectedLeaves = append(selectedLeaves, entry.leaf)
+				selectedDealers = append(selectedDealers, wave[j])
+				if len(selectedLeaves) == s.params.componentCount {
+					return selectedLeaves, selectedDealers, nil
+				}
+			}
+		}
+		pos += waveSize
 	}
 	return nil, nil, fmt.Errorf("Direction A SelectPrefix found only %d valid components, need %d",
 		len(selectedLeaves), s.params.componentCount)

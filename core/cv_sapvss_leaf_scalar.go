@@ -568,6 +568,9 @@ func cvVerifyLeafStatementCoreModeScalar(
 	if err := cvValidateEvidencePartitionScalar(expectedContext, &leaf.Partition); err != nil {
 		return nil, err
 	}
+	if _, _, err := cvLeafSharedRScalar(leaf, validatePoints); err != nil {
+		return nil, err
+	}
 	fallbackSet := make(map[int]struct{}, len(leaf.Partition.FallbackReceiverIndices))
 	for _, index := range leaf.Partition.FallbackReceiverIndices {
 		fallbackSet[index] = struct{}{}
@@ -675,6 +678,48 @@ func cvLeafScalarUnsignedCanonicalBytesSized(
 	return cvLeafScalarUnsignedCanonicalBytesMode(leaf, receivers, false, sizeHint)
 }
 
+func cvLeafSharedRScalar(
+	leaf *cvLeafScalar, validatePoints bool,
+) ([]bls12381.G1Affine, bls12381.G1Affine, error) {
+	if leaf == nil || len(leaf.Receivers) == 0 {
+		return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 leaf receivers for shared R")
+	}
+	chunks, err := cvChunkCount(leaf.Context.Profile)
+	if err != nil {
+		return nil, bls12381.G1Affine{}, err
+	}
+	first := &leaf.Receivers[0].Offer
+	if len(first.ScalarChunks) != chunks {
+		return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 leaf shared scalar R dimensions")
+	}
+	sharedScalarR := make([]bls12381.G1Affine, chunks)
+	for chunk := 0; chunk < chunks; chunk++ {
+		sharedScalarR[chunk] = first.ScalarChunks[chunk].r
+		if validatePoints && !cvValidG1(&sharedScalarR[chunk], true) {
+			return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 leaf shared scalar R at chunk %d", chunk)
+		}
+	}
+	sharedBlindingR := first.Blinding.r
+	if validatePoints && !cvValidG1(&sharedBlindingR, true) {
+		return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 leaf shared blinding R")
+	}
+	for i := range leaf.Receivers {
+		offer := &leaf.Receivers[i].Offer
+		if len(offer.ScalarChunks) != chunks {
+			return nil, bls12381.G1Affine{}, fmt.Errorf("CV V2 leaf receiver %d scalar chunk mismatch", i+1)
+		}
+		for chunk := 0; chunk < chunks; chunk++ {
+			if !offer.ScalarChunks[chunk].r.Equal(&sharedScalarR[chunk]) {
+				return nil, bls12381.G1Affine{}, fmt.Errorf("CV V2 leaf receiver %d scalar chunk %d R mismatch", i+1, chunk)
+			}
+		}
+		if !offer.Blinding.r.Equal(&sharedBlindingR) {
+			return nil, bls12381.G1Affine{}, fmt.Errorf("CV V2 leaf receiver %d blinding R mismatch", i+1)
+		}
+	}
+	return sharedScalarR, sharedBlindingR, nil
+}
+
 func cvLeafScalarUnsignedCanonicalBytesMode(
 	leaf *cvLeafScalar, receivers *cvReceiverKeyMaterialScalar, validateEvidence bool, sizeHint int,
 ) ([]byte, error) {
@@ -682,6 +727,10 @@ func cvLeafScalarUnsignedCanonicalBytesMode(
 		cvValidateEvidencePartitionScalar(&leaf.Context, &leaf.Partition) != nil ||
 		len(leaf.Receivers) != len(leaf.Context.NewRoster) {
 		return nil, fmt.Errorf("invalid CV V2 unsigned leaf")
+	}
+	sharedScalarR, sharedBlindingR, err := cvLeafSharedRScalar(leaf, validateEvidence)
+	if err != nil {
+		return nil, err
 	}
 	contextWire, err := cvLeafContextScalarCanonicalBytes(&leaf.Context)
 	if err != nil {
@@ -712,6 +761,10 @@ func cvLeafScalarUnsignedCanonicalBytesMode(
 	}
 	_ = cvWriteBytes(&wire, coreWire)
 	_ = cvWriteBytes(&wire, partitionWire)
+	if err := cvWritePointVectorMode(&wire, sharedScalarR, validateEvidence); err != nil {
+		return nil, err
+	}
+	cvWritePoint(&wire, &sharedBlindingR)
 	if err := cvWriteUint32(&wire, len(leaf.Receivers)); err != nil {
 		return nil, err
 	}
@@ -730,10 +783,12 @@ func cvLeafScalarUnsignedCanonicalBytesMode(
 			if validateEvidence {
 				offerWire, err = cvFallbackLaneOfferScalarCanonicalBytes(
 					&leaf.Context, leaf.DealerID, &receiver.Offer, &receivers.encryptionPublicKeys[i],
+					sharedScalarR, &sharedBlindingR,
 				)
 			} else {
 				offerWire, err = cvFallbackLaneOfferScalarCanonicalBytesAfterValidation(
 					&leaf.Context, leaf.DealerID, &receiver.Offer,
+					sharedScalarR, &sharedBlindingR,
 				)
 			}
 			if err != nil {
@@ -749,10 +804,12 @@ func cvLeafScalarUnsignedCanonicalBytesMode(
 			if validateEvidence {
 				offerWire, err = cvPublicACKLaneOfferScalarCanonicalBytes(
 					&leaf.Context, leaf.DealerID, &receiver.Offer, &receivers.encryptionPublicKeys[i],
+					sharedScalarR, &sharedBlindingR,
 				)
 			} else {
 				offerWire, err = cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(
 					&leaf.Context, leaf.DealerID, &receiver.Offer,
+					sharedScalarR, &sharedBlindingR,
 				)
 			}
 			if err != nil {
@@ -1004,6 +1061,18 @@ func cvDecodeLeafScalarUnsignedSidechannel(
 	if err != nil {
 		return nil, err
 	}
+	chunks, err := cvChunkCount(expectedContext.Profile)
+	if err != nil {
+		return nil, err
+	}
+	sharedScalarR, err := cvReadExactPointVectorDeferred(r, chunks, "V2 shared scalar R")
+	if err != nil {
+		return nil, err
+	}
+	sharedBlindingR, err := r.pointDeferred()
+	if err != nil {
+		return nil, fmt.Errorf("invalid CV V2 shared blinding R")
+	}
 	count, err := r.uint32()
 	if err != nil || count != len(expectedContext.NewRoster) {
 		return nil, fmt.Errorf("invalid CV V2 receiver transcript count")
@@ -1034,10 +1103,12 @@ func cvDecodeLeafScalarUnsignedSidechannel(
 		if isFallback {
 			offer, err = cvDecodeFallbackLaneOfferScalar(
 				offerWire, expectedContext, leaf.DealerID, expectedContext.NewRoster[i], i+1,
+				sharedScalarR, &sharedBlindingR,
 			)
 		} else {
 			offer, err = cvDecodePublicACKLaneOfferScalarSidechannel(
 				offerWire, side, expectedContext, leaf.DealerID, expectedContext.NewRoster[i], i+1,
+				sharedScalarR, &sharedBlindingR,
 			)
 		}
 		if err != nil {

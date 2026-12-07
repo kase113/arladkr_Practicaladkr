@@ -58,7 +58,7 @@ func TestCVBlindingProofScalarRejectsMutations(t *testing.T) {
 	}
 
 	badCoinResp := cvCloneBlindingProofScalar(&leaf.BlindingProof)
-	badCoinResp.BlindingCoinResponses[0].Add(&badCoinResp.BlindingCoinResponses[0], &one)
+	badCoinResp.BlindingCoinResponse.Add(&badCoinResp.BlindingCoinResponse, &one)
 	if err := cvVerifyBlindingScalar(context, leaf.DealerID, ackOffers, receivers.encryptionPublicKeys, &badCoinResp); err == nil {
 		t.Fatal("accepted blinding proof with mutated coin response")
 	}
@@ -74,7 +74,17 @@ func TestCVBlindingProofScalarRejectsMutations(t *testing.T) {
 	badCipher.Blinding.r.Add(&badCipher.Blinding.r, &genG1)
 	badCipherOffers[0] = badCipher
 	if err := cvVerifyBlindingScalar(context, leaf.DealerID, badCipherOffers, receivers.encryptionPublicKeys, &leaf.BlindingProof); err == nil {
-		t.Fatal("accepted blinding proof with mutated Blinding.r")
+		t.Fatal("accepted blinding proof with mismatched Blinding.r")
+	}
+
+	shiftedAllROffers := make([]*cvReceiverLaneOfferScalar, len(ackOffers))
+	for i := range ackOffers {
+		shifted := cvClonePublicLaneOfferScalar(ackOffers[i])
+		shifted.Blinding.r.Add(&shifted.Blinding.r, &genG1)
+		shiftedAllROffers[i] = shifted
+	}
+	if err := cvVerifyBlindingScalar(context, leaf.DealerID, shiftedAllROffers, receivers.encryptionPublicKeys, &leaf.BlindingProof); err == nil {
+		t.Fatal("accepted blinding proof with globally shifted Blinding.r")
 	}
 
 	if err := cvVerifyBlindingScalar(context, leaf.DealerID+1, ackOffers, receivers.encryptionPublicKeys, &leaf.BlindingProof); err == nil {
@@ -211,14 +221,22 @@ func TestCVLeafScalarB1aLiveN64SizeAndVerifySpeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	offers := make([]*cvReceiverLaneOfferScalar, n)
 	witnesses := make([]*cvDealerReceiverWitnessScalar, n)
 	acks := make([]*cvACKEvidenceScalar, n)
 	for i, rid := range newRoster {
 		sVal := cvEvaluateScalarPolynomialScalar(scalarCoeffs, i+1)
 		bVal := cvEvaluateScalarPolynomialScalar(blindCoeffs, i+1)
-		offers[i], witnesses[i], err = cvEncryptReceiverLanesScalar(
-			context, dealer, rid, i+1, &receivers.encryptionPublicKeys[i], sVal, bVal,
+		offers[i], witnesses[i], err = cvEncryptReceiverLanesWithSharedRandomnessScalar(
+			context, dealer, rid, i+1, &receivers.encryptionPublicKeys[i], sVal, bVal, shared,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -250,10 +268,6 @@ func TestCVLeafScalarB1aLiveN64SizeAndVerifySpeed(t *testing.T) {
 		}()},
 		blindingProof, nil, receivers, validators,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chunks, err := cvChunkCount(context.Profile)
 	if err != nil {
 		t.Fatal(err)
 	}

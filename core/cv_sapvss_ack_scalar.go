@@ -25,23 +25,35 @@ type cvACKEvidenceScalar struct {
 
 func cvFallbackLaneOfferScalarCanonicalBytes(
 	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
-	receiverPublicKey *bls12381.G1Affine,
+	receiverPublicKey *bls12381.G1Affine, sharedScalarR []bls12381.G1Affine, sharedBlindingR *bls12381.G1Affine,
 ) ([]byte, error) {
 	if dealerID < 0 || cvValidateLaneOfferShapeScalar(context, offer, receiverPublicKey) != nil {
 		return nil, fmt.Errorf("invalid CV V2 fallback lane")
 	}
-	return cvFallbackLaneOfferScalarCanonicalBytesAfterValidation(context, dealerID, offer)
+	return cvFallbackLaneOfferScalarCanonicalBytesAfterValidation(
+		context, dealerID, offer, sharedScalarR, sharedBlindingR,
+	)
 }
 
 func cvFallbackLaneOfferScalarCanonicalBytesAfterValidation(
 	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
+	sharedScalarR []bls12381.G1Affine, sharedBlindingR *bls12381.G1Affine,
 ) ([]byte, error) {
-	if context == nil || dealerID < 0 || offer == nil || offer.ReceiverID < 0 || offer.ReceiverIndex <= 0 {
+	if context == nil || dealerID < 0 || offer == nil || offer.ReceiverID < 0 ||
+		offer.ReceiverIndex <= 0 || sharedBlindingR == nil {
 		return nil, fmt.Errorf("invalid verified CV V2 fallback lane")
 	}
 	chunks, err := cvChunkCount(context.Profile)
-	if err != nil || len(offer.ScalarChunks) != chunks {
+	if err != nil || len(offer.ScalarChunks) != chunks || len(sharedScalarR) != chunks {
 		return nil, fmt.Errorf("invalid verified CV V2 fallback lane dimensions")
+	}
+	for chunk := range offer.ScalarChunks {
+		if !offer.ScalarChunks[chunk].r.Equal(&sharedScalarR[chunk]) {
+			return nil, fmt.Errorf("CV V2 fallback lane scalar chunk %d R mismatch", chunk)
+		}
+	}
+	if !offer.Blinding.r.Equal(sharedBlindingR) {
+		return nil, fmt.Errorf("CV V2 fallback lane blinding R mismatch")
 	}
 	contextDigest, err := cvLeafContextDigestScalar(context)
 	if err != nil {
@@ -60,15 +72,19 @@ func cvFallbackLaneOfferScalarCanonicalBytesAfterValidation(
 		return nil, err
 	}
 	for chunk := range offer.ScalarChunks {
-		cvWriteCiphertext(&wire, &offer.ScalarChunks[chunk])
+		cvWritePoint(&wire, &offer.ScalarChunks[chunk].c)
 	}
-	cvWriteCiphertext(&wire, &offer.Blinding)
+	cvWritePoint(&wire, &offer.Blinding.c)
 	return wire.Bytes(), nil
 }
 
 func cvDecodeFallbackLaneOfferScalar(
 	wire []byte, context *cvLeafContextScalar, expectedDealer, expectedReceiverID, expectedReceiverIndex int,
+	sharedScalarR []bls12381.G1Affine, sharedBlindingR *bls12381.G1Affine,
 ) (*cvReceiverLaneOfferScalar, error) {
+	if sharedBlindingR == nil {
+		return nil, fmt.Errorf("missing CV V2 shared blinding R")
+	}
 	r := newCVWireReader(wire)
 	domain, err := r.bytes(len(cvFallbackLaneWireDomainScalar))
 	if err != nil || !bytes.Equal(domain, []byte(cvFallbackLaneWireDomainScalar)) {
@@ -96,8 +112,8 @@ func cvDecodeFallbackLaneOfferScalar(
 		return nil, fmt.Errorf("invalid CV V2 fallback lane evaluation")
 	}
 	chunks, err := cvChunkCount(context.Profile)
-	if err != nil {
-		return nil, err
+	if err != nil || len(sharedScalarR) != chunks {
+		return nil, fmt.Errorf("invalid CV V2 fallback shared scalar R dimensions")
 	}
 	count, err := r.uint32()
 	if err != nil || count != chunks {
@@ -108,19 +124,23 @@ func cvDecodeFallbackLaneOfferScalar(
 		ScalarChunks: make([]cvElGamalCiphertext, chunks),
 	}
 	for chunk := 0; chunk < chunks; chunk++ {
-		offer.ScalarChunks[chunk], err = r.ciphertext()
-		if err != nil {
+		cPoint, pointErr := r.point()
+		if pointErr != nil {
 			return nil, fmt.Errorf("invalid CV V2 fallback scalar ciphertext")
 		}
+		offer.ScalarChunks[chunk] = cvElGamalCiphertext{r: sharedScalarR[chunk], c: cPoint}
 	}
-	offer.Blinding, err = r.ciphertext()
+	blindingC, err := r.point()
 	if err != nil {
 		return nil, fmt.Errorf("invalid CV V2 fallback blinding ciphertext")
 	}
+	offer.Blinding = cvElGamalCiphertext{r: *sharedBlindingR, c: blindingC}
 	if r.reader.Len() != 0 {
 		return nil, fmt.Errorf("trailing CV V2 fallback lane bytes")
 	}
-	canonical, err := cvFallbackLaneOfferScalarCanonicalBytesAfterValidation(context, expectedDealer, offer)
+	canonical, err := cvFallbackLaneOfferScalarCanonicalBytesAfterValidation(
+		context, expectedDealer, offer, sharedScalarR, sharedBlindingR,
+	)
 	if err != nil || !bytes.Equal(canonical, wire) {
 		return nil, fmt.Errorf("non-canonical CV V2 fallback lane")
 	}
@@ -465,23 +485,35 @@ func cvDecodeReceiverLaneOfferScalarMode(
 
 func cvPublicACKLaneOfferScalarCanonicalBytes(
 	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
-	receiverPublicKey *bls12381.G1Affine,
+	receiverPublicKey *bls12381.G1Affine, sharedScalarR []bls12381.G1Affine, sharedBlindingR *bls12381.G1Affine,
 ) ([]byte, error) {
 	if dealerID < 0 || cvValidateLaneOfferShapeScalar(context, offer, receiverPublicKey) != nil {
 		return nil, fmt.Errorf("invalid CV V2 public ACK lane offer")
 	}
-	return cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(context, dealerID, offer)
+	return cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(
+		context, dealerID, offer, sharedScalarR, sharedBlindingR,
+	)
 }
 
 func cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(
 	context *cvLeafContextScalar, dealerID int, offer *cvReceiverLaneOfferScalar,
+	sharedScalarR []bls12381.G1Affine, sharedBlindingR *bls12381.G1Affine,
 ) ([]byte, error) {
-	if context == nil || dealerID < 0 || offer == nil || offer.ReceiverID < 0 || offer.ReceiverIndex <= 0 {
+	if context == nil || dealerID < 0 || offer == nil || offer.ReceiverID < 0 ||
+		offer.ReceiverIndex <= 0 || sharedBlindingR == nil {
 		return nil, fmt.Errorf("invalid verified CV V2 public ACK lane offer")
 	}
 	chunks, err := cvChunkCount(context.Profile)
-	if err != nil || len(offer.ScalarChunks) != chunks {
+	if err != nil || len(offer.ScalarChunks) != chunks || len(sharedScalarR) != chunks {
 		return nil, fmt.Errorf("invalid verified CV V2 public ACK lane dimensions")
+	}
+	for chunk := range offer.ScalarChunks {
+		if !offer.ScalarChunks[chunk].r.Equal(&sharedScalarR[chunk]) {
+			return nil, fmt.Errorf("CV V2 public ACK lane scalar chunk %d R mismatch", chunk)
+		}
+	}
+	if !offer.Blinding.r.Equal(sharedBlindingR) {
+		return nil, fmt.Errorf("CV V2 public ACK lane blinding R mismatch")
 	}
 	contextDigest, err := cvLeafContextDigestScalar(context)
 	if err != nil {
@@ -500,19 +532,20 @@ func cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(
 		return nil, err
 	}
 	for chunk := range offer.ScalarChunks {
-		cvWriteCiphertext(&wire, &offer.ScalarChunks[chunk])
+		cvWritePoint(&wire, &offer.ScalarChunks[chunk].c)
 	}
-	cvWriteCiphertext(&wire, &offer.Blinding)
+	cvWritePoint(&wire, &offer.Blinding.c)
 	return wire.Bytes(), nil
 }
 
 func cvDecodePublicACKLaneOfferScalarSidechannel(
 	wire []byte, side *cvDecodeSidechannelScalar, context *cvLeafContextScalar,
 	expectedDealer, expectedReceiverID, expectedReceiverIndex int,
+	sharedScalarR []bls12381.G1Affine, sharedBlindingR *bls12381.G1Affine,
 ) (*cvReceiverLaneOfferScalar, error) {
 	if expectedDealer < 0 || cvValidateLeafContextScalar(context) != nil ||
 		expectedReceiverIndex <= 0 || expectedReceiverIndex > len(context.NewRoster) ||
-		context.NewRoster[expectedReceiverIndex-1] != expectedReceiverID {
+		context.NewRoster[expectedReceiverIndex-1] != expectedReceiverID || sharedBlindingR == nil {
 		return nil, fmt.Errorf("invalid expected CV V2 public ACK lane binding")
 	}
 	r := newCVWireReaderSide(wire, side)
@@ -542,8 +575,8 @@ func cvDecodePublicACKLaneOfferScalarSidechannel(
 		return nil, fmt.Errorf("invalid CV V2 public ACK lane evaluation")
 	}
 	chunks, err := cvChunkCount(context.Profile)
-	if err != nil {
-		return nil, err
+	if err != nil || len(sharedScalarR) != chunks {
+		return nil, fmt.Errorf("invalid CV V2 public ACK shared scalar R dimensions")
 	}
 	offer := &cvReceiverLaneOfferScalar{
 		ReceiverID: expectedReceiverID, ReceiverIndex: expectedReceiverIndex, Evaluation: evaluation,
@@ -554,22 +587,26 @@ func cvDecodePublicACKLaneOfferScalarSidechannel(
 		return nil, fmt.Errorf("invalid CV V2 public ACK scalar chunk count")
 	}
 	for chunk := 0; chunk < chunks; chunk++ {
-		offer.ScalarChunks[chunk], err = r.ciphertextDeferred()
-		if err != nil {
+		cPoint, pointErr := r.pointDeferred()
+		if pointErr != nil {
 			return nil, fmt.Errorf("invalid CV V2 public ACK scalar ciphertext")
 		}
+		offer.ScalarChunks[chunk] = cvElGamalCiphertext{r: sharedScalarR[chunk], c: cPoint}
 	}
-	offer.Blinding, err = r.ciphertextDeferred()
+	blindingC, err := r.pointDeferred()
 	if err != nil {
 		return nil, fmt.Errorf("invalid CV V2 public ACK blinding ciphertext")
 	}
+	offer.Blinding = cvElGamalCiphertext{r: *sharedBlindingR, c: blindingC}
 	if r.reader.Len() != 0 {
 		return nil, fmt.Errorf("trailing CV V2 public ACK lane bytes")
 	}
 	if err := r.assertDecodedSubgroup(); err != nil {
 		return nil, fmt.Errorf("invalid CV V2 public ACK lane point: %w", err)
 	}
-	canonical, err := cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(context, expectedDealer, offer)
+	canonical, err := cvPublicACKLaneOfferScalarCanonicalBytesAfterValidation(
+		context, expectedDealer, offer, sharedScalarR, sharedBlindingR,
+	)
 	if err != nil || !bytes.Equal(canonical, wire) {
 		return nil, fmt.Errorf("non-canonical CV V2 public ACK lane")
 	}

@@ -142,6 +142,14 @@ func (s *cvAPDBNetworkServiceScalar) BuildLeafMaterialScalar(ctx context.Context
 		acks:         make(map[int]*cvACKEvidenceScalar, quorum), quorum: quorum,
 		ready: make(chan struct{}, 1), allReady: make(chan struct{}, 1),
 	}
+	chunks, err := cvChunkCount(s.cfg.LeafContext.Profile)
+	if err != nil {
+		return nil, err
+	}
+	sharedRandomness, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		return nil, err
+	}
 	offerWires := make([][]byte, len(s.cfg.NewRoster))
 	buildErrs := make([]error, len(s.cfg.NewRoster))
 	buildReceiverLane := func(i int) {
@@ -150,9 +158,9 @@ func (s *cvAPDBNetworkServiceScalar) BuildLeafMaterialScalar(ctx context.Context
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
 		blinding := cvEvaluateScalarPolynomialScalar(blindingCoefficients, index)
 		var err error
-		pending.offers[i], pending.witnesses[i], err = cvEncryptReceiverLanesScalar(
+		pending.offers[i], pending.witnesses[i], err = cvEncryptReceiverLanesWithSharedRandomnessScalar(
 			s.cfg.LeafContext, s.cfg.LocalNode, receiverID, index,
-			&s.cfg.Receivers.encryptionPublicKeys[i], scalar, blinding,
+			&s.cfg.Receivers.encryptionPublicKeys[i], scalar, blinding, sharedRandomness,
 		)
 		if err != nil {
 			buildErrs[i] = err
@@ -364,12 +372,12 @@ func cvLeafWireSizeScalar(context *cvLeafContextScalar, chunks, fallbackCount in
 	coefficients := context.SharingDegree + 1
 	ackCount := receivers - fallbackCount
 	pointBytes := bls12381.SizeOfG1AffineCompressed
-	ciphertextBytes := 2 * pointBytes
+	publicCiphertextBytes := pointBytes
 
 	coreProofBytes := cvFramedWireSizeScalar(len(cvCoreProofWireDomainScalar)) +
 		cvPointVectorWireSizeScalar(coefficients) + 2*cvScalarVectorWireSizeScalar(coefficients)
-	fallbackLaneBytes := cvLaneWireSizeScalar(len(cvFallbackLaneWireDomainScalar), chunks, ciphertextBytes)
-	ackLaneBytes := cvLaneWireSizeScalar(len(cvPublicACKLaneWireDomainScalar), chunks, ciphertextBytes)
+	fallbackLaneBytes := cvLaneWireSizeScalar(len(cvFallbackLaneWireDomainScalar), chunks, publicCiphertextBytes)
+	ackLaneBytes := cvLaneWireSizeScalar(len(cvPublicACKLaneWireDomainScalar), chunks, publicCiphertextBytes)
 	ackEvidenceBytes := cvFramedWireSizeScalar(len(cvACKWireDomainScalar)) +
 		cvFramedWireSizeScalar(ed25519.SignatureSize)
 	blindingProofBytes := cvBlindingProofWireSizeScalar(ackCount)
@@ -378,7 +386,8 @@ func cvLeafWireSizeScalar(context *cvLeafContextScalar, chunks, fallbackCount in
 
 	unsignedBytes := cvFramedWireSizeScalar(len(cvLeafUnsignedWireDomainScalar)) +
 		cvFramedWireSizeScalar(len(contextWire)) + 8 + cvPointVectorWireSizeScalar(coefficients) +
-		cvFramedWireSizeScalar(coreProofBytes) + cvFramedWireSizeScalar(partitionBytes) + 4 +
+		cvFramedWireSizeScalar(coreProofBytes) + cvFramedWireSizeScalar(partitionBytes) +
+		cvPointVectorWireSizeScalar(chunks) + pointBytes + 4 +
 		cvFramedWireSizeScalar(blindingProofBytes)
 	unsignedBytes += fallbackCount * (4 + cvFramedWireSizeScalar(fallbackLaneBytes))
 	unsignedBytes += ackCount * (4 + cvFramedWireSizeScalar(ackLaneBytes) + cvFramedWireSizeScalar(ackEvidenceBytes))
@@ -423,10 +432,11 @@ func cvFallbackEvidenceWireSizeScalar(context *cvLeafContextScalar, chunks, fall
 
 func cvAggregateWireSizeScalar(context *cvLeafContextScalar, params cvScalarParams, chunks int) int {
 	pointBytes := bls12381.SizeOfG1AffineCompressed
-	ciphertextBytes := 2 * pointBytes
+	ciphertextBytes := pointBytes
 	unsignedBytes := cvFramedWireSizeScalar(len(cvAggregateWireScalarDomain)) + cvFramedWireSizeScalar(32) + 4 +
 		params.componentCount*(8+cvFramedWireSizeScalar(32)) +
-		cvPointVectorWireSizeScalar(context.SharingDegree+1) + 4 +
+		cvPointVectorWireSizeScalar(context.SharingDegree+1) +
+		cvPointVectorWireSizeScalar(chunks) + pointBytes + 4 +
 		len(context.NewRoster)*(8+8+pointBytes+4+(chunks+1)*ciphertextBytes)
 	return cvFramedWireSizeScalar(unsignedBytes) + cvFramedWireSizeScalar(32)
 }

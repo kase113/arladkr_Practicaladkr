@@ -31,6 +31,14 @@ func cvBuildReferenceAllACKLeafScalar(
 	if err != nil {
 		return nil, err
 	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		return nil, err
+	}
 	offers := make([]*cvReceiverLaneOfferScalar, len(context.NewRoster))
 	witnesses := make([]*cvDealerReceiverWitnessScalar, len(context.NewRoster))
 	acks := make([]*cvACKEvidenceScalar, len(context.NewRoster))
@@ -38,8 +46,8 @@ func cvBuildReferenceAllACKLeafScalar(
 		index := i + 1
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
 		blinding := cvEvaluateScalarPolynomialScalar(blindingCoefficients, index)
-		offers[i], witnesses[i], err = cvEncryptReceiverLanesScalar(context, dealer, receiverID, index,
-			&receivers.encryptionPublicKeys[i], scalar, blinding)
+		offers[i], witnesses[i], err = cvEncryptReceiverLanesWithSharedRandomnessScalar(context, dealer, receiverID, index,
+			&receivers.encryptionPublicKeys[i], scalar, blinding, shared)
 		if err != nil {
 			return nil, err
 		}

@@ -208,6 +208,14 @@ func cvBuildAllACKLeafForDealerScalar(
 	if err != nil {
 		t.Fatal(err)
 	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	offers := make([]*cvReceiverLaneOfferScalar, len(context.NewRoster))
 	witnesses := make([]*cvDealerReceiverWitnessScalar, len(context.NewRoster))
 	acks := make([]*cvACKEvidenceScalar, len(context.NewRoster))
@@ -215,8 +223,8 @@ func cvBuildAllACKLeafForDealerScalar(
 		index := i + 1
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
 		blinding := cvEvaluateScalarPolynomialScalar(blindingCoefficients, index)
-		offers[i], witnesses[i], err = cvEncryptReceiverLanesScalar(
-			context, dealer, receiverID, index, &receivers.encryptionPublicKeys[i], scalar, blinding,
+		offers[i], witnesses[i], err = cvEncryptReceiverLanesWithSharedRandomnessScalar(
+			context, dealer, receiverID, index, &receivers.encryptionPublicKeys[i], scalar, blinding, shared,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -241,4 +249,92 @@ func cvBuildAllACKLeafForDealerScalar(
 		t.Fatal(err)
 	}
 	return leaf
+}
+
+func TestCVAggregateScalarRejectsMismatchedSharedR(t *testing.T) {
+	first, context, receivers, validators := cvAllACKLeafScalarFixture(t)
+	params, err := cvDeriveScalarParams(cvScalarParamsTestConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaves := []*cvLeafScalar{first}
+	for i := 1; i < params.componentCount; i++ {
+		leaves = append(leaves, cvBuildAllACKLeafForDealerScalar(t, context.OldRoster[i], context, receivers, validators))
+	}
+	aggregate, err := cvAggScalar(leaves, context, params, receivers, validators)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mismatchScalar := *aggregate
+	mismatchScalar.Receivers = append([]cvAggregateReceiverScalar(nil), aggregate.Receivers...)
+	mismatchScalar.Receivers[0].ScalarChunks = append([]cvElGamalCiphertext(nil), aggregate.Receivers[0].ScalarChunks...)
+	mismatchScalar.Receivers[0].ScalarChunks[0].r.Add(&mismatchScalar.Receivers[0].ScalarChunks[0].r, &genG1)
+	if _, err := cvAggregateScalarUnsignedCanonicalBytes(&mismatchScalar, context, params); err == nil {
+		t.Fatal("aggregate encoder accepted mismatched ScalarChunks[0].r")
+	}
+
+	mismatchBlinding := *aggregate
+	mismatchBlinding.Receivers = append([]cvAggregateReceiverScalar(nil), aggregate.Receivers...)
+	mismatchBlinding.Receivers[0].Blinding.r.Add(&mismatchBlinding.Receivers[0].Blinding.r, &genG1)
+	if _, err := cvAggregateScalarUnsignedCanonicalBytes(&mismatchBlinding, context, params); err == nil {
+		t.Fatal("aggregate encoder accepted mismatched Blinding.r")
+	}
+
+	badLeaf := *leaves[0]
+	badLeaf.Receivers = append([]cvLeafReceiverScalar(nil), leaves[0].Receivers...)
+	badLeaf.Receivers[0].Offer = *cvClonePublicLaneOfferScalar(&leaves[0].Receivers[0].Offer)
+	badLeaf.Receivers[0].Offer.ScalarChunks[0].r.Add(&badLeaf.Receivers[0].Offer.ScalarChunks[0].r, &genG1)
+	badLeaves := append([]*cvLeafScalar(nil), leaves...)
+	badLeaves[0] = &badLeaf
+	if _, err := cvAggVerifiedScalar(badLeaves, context, params); err == nil {
+		t.Fatal("cvAggVerifiedScalar accepted leaf with mismatched shared R")
+	}
+}
+
+func TestCVScalarSharedRN64WireSizeBudget(t *testing.T) {
+	const (
+		n = 64
+		f = 21
+	)
+	oldRoster := make([]int, n)
+	newRoster := make([]int, n)
+	for i := 0; i < n; i++ {
+		oldRoster[i] = i
+		newRoster[i] = n + i
+	}
+	cfg := Config{
+		SID: "cv-shared-r-n64-budget", Epoch: 1,
+		OldCommittee: oldRoster, NewCommittee: newRoster,
+		OldFaults: f, NewFaults: f,
+		CVProposerSampleSize: 10, CVValidatorSampleSize: 10,
+	}
+	params, err := cvDeriveScalarParams(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	context := &cvLeafContextScalar{
+		SID: cfg.SID, Epoch: uint64(cfg.Epoch),
+		OldRoster: oldRoster, NewRoster: newRoster,
+		ReceiverRegistryDigest: hashBytes([]byte("cv-shared-r-n64-registry")),
+		SharingDegree:          params.newShareDegree,
+		Profile:                cvChunkProfile{chunkBits: cvDefaultScalarChunkBits, maxComponents: params.componentCount},
+	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafBytes, err := cvLeafWireSizeScalar(context, chunks, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aggBytes := cvAggregateWireSizeScalar(context, params, chunks)
+	if leafBytes > 85*1024 {
+		t.Fatalf("n=64 all-ACK leaf wire size=%d exceeds 85 KB budget", leafBytes)
+	}
+	if aggBytes > 65*1024 {
+		t.Fatalf("n=64 aggregate wire size=%d exceeds 65 KB budget", aggBytes)
+	}
+	t.Logf("shared-R n=64 (chunkBits=%d, chunks=%d): all_ack_leaf=%d bytes, aggregate=%d bytes",
+		cvDefaultScalarChunkBits, chunks, leafBytes, aggBytes)
 }

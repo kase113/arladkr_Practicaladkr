@@ -99,13 +99,21 @@ func buildMixedACKFallbackTestLeaf(
 	if err != nil {
 		t.Fatal(err)
 	}
+	chunks, err := cvChunkCount(leafCtx.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	offers := make([]*cvReceiverLaneOfferScalar, n)
 	witnesses := make([]*cvDealerReceiverWitnessScalar, n)
 	for i, rid := range leafCtx.NewRoster {
 		sVal := cvEvaluateScalarPolynomialScalar(scalarCoeffs, i+1)
 		bVal := cvEvaluateScalarPolynomialScalar(blindCoeffs, i+1)
-		offers[i], witnesses[i], err = cvEncryptReceiverLanesScalar(
-			leafCtx, dealerID, rid, i+1, &receivers.encryptionPublicKeys[i], sVal, bVal,
+		offers[i], witnesses[i], err = cvEncryptReceiverLanesWithSharedRandomnessScalar(
+			leafCtx, dealerID, rid, i+1, &receivers.encryptionPublicKeys[i], sVal, bVal, shared,
 		)
 		if err != nil {
 			t.Fatal(err)

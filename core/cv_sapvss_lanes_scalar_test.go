@@ -584,3 +584,69 @@ func TestCVReceiverLanesScalarChunkBits16TableMatchesDecryption(t *testing.T) {
 		t.Fatal("chunkBits=16 decryption did not recover scalar/blinding")
 	}
 }
+
+func TestCVDealerSharedRandomnessUsesFreshOwnershipNonces(t *testing.T) {
+	ctx, dealer, rid0, idx0, sec0, pk0, s0, b0 := cvReceiverLanesScalarFixture(t)
+	rid1 := ctx.NewRoster[0]
+	idx1 := 1
+	var sec1 fr.Element
+	if _, err := sec1.SetRandom(); err != nil {
+		t.Fatal(err)
+	}
+	pk1, err := cvReceiverPublicKey(sec1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s1, b1 fr.Element
+	if _, err := s1.SetRandom(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b1.SetRandom(); err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := cvChunkCount(ctx.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer0, w0, err := cvEncryptReceiverLanesWithSharedRandomnessScalar(
+		ctx, dealer, rid0, idx0, &pk0, s0, b0, shared,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer1, w1, err := cvEncryptReceiverLanesWithSharedRandomnessScalar(
+		ctx, dealer, rid1, idx1, &pk1, s1, b1, shared,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chunk := 0; chunk < chunks; chunk++ {
+		if !offer0.ScalarChunks[chunk].r.Equal(&offer1.ScalarChunks[chunk].r) {
+			t.Fatalf("chunk %d R not shared across receivers", chunk)
+		}
+		if offer0.Ownership.ScalarCoinCommitments[chunk].Equal(&offer1.Ownership.ScalarCoinCommitments[chunk]) {
+			t.Fatalf("chunk %d Schnorr coin commitment reused across receivers", chunk)
+		}
+	}
+	if !offer0.Blinding.r.Equal(&offer1.Blinding.r) {
+		t.Fatal("blinding R not shared across receivers")
+	}
+	if offer0.Ownership.BlindingCoinCommitment.Equal(&offer1.Ownership.BlindingCoinCommitment) {
+		t.Fatal("blinding Schnorr coin commitment reused across receivers")
+	}
+	if !w0.BlindingCoin.Equal(&w1.BlindingCoin) {
+		t.Fatal("witnesses did not preserve shared blinding coin")
+	}
+	gotS0, _, err := cvVerifyAndDecryptReceiverLanesScalar(ctx, dealer, offer0, &pk0, sec0)
+	if err != nil || !gotS0.Equal(&s0) {
+		t.Fatalf("decrypt shared-R offer0 failed: err=%v", err)
+	}
+	gotS1, _, err := cvVerifyAndDecryptReceiverLanesScalar(ctx, dealer, offer1, &pk1, sec1)
+	if err != nil || !gotS1.Equal(&s1) {
+		t.Fatalf("decrypt shared-R offer1 failed: err=%v", err)
+	}
+}

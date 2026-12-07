@@ -66,6 +66,14 @@ func cvAllACKLeafScalarFixture(
 	if err != nil {
 		t.Fatal(err)
 	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	offers := make([]*cvReceiverLaneOfferScalar, len(cfg.NewCommittee))
 	witnesses := make([]*cvDealerReceiverWitnessScalar, len(cfg.NewCommittee))
 	acks := make([]*cvACKEvidenceScalar, len(cfg.NewCommittee))
@@ -73,8 +81,8 @@ func cvAllACKLeafScalarFixture(
 		index := i + 1
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
 		blinding := cvEvaluateScalarPolynomialScalar(blindingCoefficients, index)
-		offers[i], witnesses[i], err = cvEncryptReceiverLanesScalar(
-			context, dealer, receiverID, index, &receivers.encryptionPublicKeys[i], scalar, blinding,
+		offers[i], witnesses[i], err = cvEncryptReceiverLanesWithSharedRandomnessScalar(
+			context, dealer, receiverID, index, &receivers.encryptionPublicKeys[i], scalar, blinding, shared,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -160,14 +168,23 @@ func TestCVReceiverEvaluationBatchScalarMatchesExactVerification(t *testing.T) {
 
 func TestCVOwnershipBatchScalarMatchesExactAndRejectsMutations(t *testing.T) {
 	leaf, context, receivers, _ := cvAllACKLeafScalarFixture(t)
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	offers := make([]*cvReceiverLaneOfferScalar, len(leaf.Receivers))
 	keys := append([]bls12381.G1Affine(nil), receivers.encryptionPublicKeys...)
 	for i, rid := range context.NewRoster {
 		var s, b fr.Element
 		_, _ = s.SetRandom()
 		_, _ = b.SetRandom()
-		var err error
-		offers[i], _, err = cvEncryptReceiverLanesScalar(context, leaf.DealerID, rid, i+1, &keys[i], s, b)
+		offers[i], _, err = cvEncryptReceiverLanesWithSharedRandomnessScalar(
+			context, leaf.DealerID, rid, i+1, &keys[i], s, b, shared,
+		)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,6 +453,14 @@ func cvBuildMixedLeafScalarForTest(
 	if err != nil {
 		t.Fatal(err)
 	}
+	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	offers := make([]*cvReceiverLaneOfferScalar, len(context.NewRoster))
 	acks := make([]*cvACKEvidenceScalar, len(context.NewRoster))
 	var fallbackOffer *cvReceiverLaneOfferScalar
@@ -448,8 +473,8 @@ func cvBuildMixedLeafScalarForTest(
 		scalar := cvEvaluateScalarPolynomialScalar(scalarCoefficients, index)
 		blinding := cvEvaluateScalarPolynomialScalar(blindingCoefficients, index)
 		var witness *cvDealerReceiverWitnessScalar
-		offers[i], witness, err = cvEncryptReceiverLanesScalar(
-			context, dealer, receiverID, index, &receivers.encryptionPublicKeys[i], scalar, blinding,
+		offers[i], witness, err = cvEncryptReceiverLanesWithSharedRandomnessScalar(
+			context, dealer, receiverID, index, &receivers.encryptionPublicKeys[i], scalar, blinding, shared,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -498,4 +523,97 @@ func cvBuildMixedLeafScalarForTest(
 		t.Fatal(err)
 	}
 	return leaf
+}
+
+func TestCVLeafScalarRejectsMismatchedSharedRAndTamperedHeaderR(t *testing.T) {
+	leaf, context, receivers, validators := cvAllACKLeafScalarFixture(t)
+
+	// 1. Mismatched ScalarChunks[0].r across receivers.
+	mismatchScalar := *leaf
+	mismatchScalar.Receivers = append([]cvLeafReceiverScalar(nil), leaf.Receivers...)
+	mismatchScalar.Receivers[0].Offer = *cvClonePublicLaneOfferScalar(&leaf.Receivers[0].Offer)
+	mismatchScalar.Receivers[0].Offer.ScalarChunks[0].r.Add(
+		&mismatchScalar.Receivers[0].Offer.ScalarChunks[0].r, &genG1,
+	)
+	if err := cvVerifyAPVSSScalar(&mismatchScalar, context, receivers, validators); err == nil {
+		t.Fatal("VerifyAPVSS accepted leaf with mismatched ScalarChunks[0].r")
+	}
+	if _, err := cvLeafScalarUnsignedCanonicalBytes(&mismatchScalar, receivers); err == nil {
+		t.Fatal("canonical encoder accepted leaf with mismatched ScalarChunks[0].r")
+	}
+
+	// 2. Mismatched Blinding.r across receivers.
+	mismatchBlinding := *leaf
+	mismatchBlinding.Receivers = append([]cvLeafReceiverScalar(nil), leaf.Receivers...)
+	mismatchBlinding.Receivers[0].Offer = *cvClonePublicLaneOfferScalar(&leaf.Receivers[0].Offer)
+	mismatchBlinding.Receivers[0].Offer.Blinding.r.Add(
+		&mismatchBlinding.Receivers[0].Offer.Blinding.r, &genG1,
+	)
+	if err := cvVerifyAPVSSScalar(&mismatchBlinding, context, receivers, validators); err == nil {
+		t.Fatal("VerifyAPVSS accepted leaf with mismatched Blinding.r")
+	}
+	if _, err := cvLeafScalarUnsignedCanonicalBytes(&mismatchBlinding, receivers); err == nil {
+		t.Fatal("canonical encoder accepted leaf with mismatched Blinding.r")
+	}
+
+	// 3. Globally tampering SharedScalarR in the leaf header (even with a re-signed dealer sig)
+	// must fail decoding/verification because ACKs bind the original ScalarChunks[chunk].r.
+	tamperedScalarR := *leaf
+	tamperedScalarR.Receivers = make([]cvLeafReceiverScalar, len(leaf.Receivers))
+	for i := range leaf.Receivers {
+		tamperedScalarR.Receivers[i] = leaf.Receivers[i]
+		tamperedScalarR.Receivers[i].Offer = *cvClonePublicLaneOfferScalar(&leaf.Receivers[i].Offer)
+		tamperedScalarR.Receivers[i].Offer.ScalarChunks[0].r.Add(
+			&tamperedScalarR.Receivers[i].Offer.ScalarChunks[0].r, &genG1,
+		)
+	}
+	unsignedScalar, err := cvLeafScalarUnsignedCanonicalBytesAfterValidation(&tamperedScalarR, receivers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dealerSec, ok := validators.localSecrets[leaf.DealerID]
+	if !ok {
+		t.Fatal("missing dealer secret")
+	}
+	tamperedScalarR.DealerSignature, err = cvSignValidatorScalar(
+		dealerSec, cvDealerSignatureDomainScalar, hashBytes([]byte(cvDealerSignatureDomainScalar), unsignedScalar),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireScalar, err := cvLeafScalarCanonicalBytesAfterValidation(&tamperedScalarR, receivers, validators)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cvDecodeLeafScalar(wireScalar, context, receivers, validators); err == nil {
+		t.Fatal("DecodeLeaf accepted tampered SharedScalarR with replayed ACKs")
+	}
+
+	// 4. Globally tampering SharedBlindingR in the leaf header must fail blinding proof + ACK verification.
+	tamperedBlindingR := *leaf
+	tamperedBlindingR.Receivers = make([]cvLeafReceiverScalar, len(leaf.Receivers))
+	for i := range leaf.Receivers {
+		tamperedBlindingR.Receivers[i] = leaf.Receivers[i]
+		tamperedBlindingR.Receivers[i].Offer = *cvClonePublicLaneOfferScalar(&leaf.Receivers[i].Offer)
+		tamperedBlindingR.Receivers[i].Offer.Blinding.r.Add(
+			&tamperedBlindingR.Receivers[i].Offer.Blinding.r, &genG1,
+		)
+	}
+	unsignedBlinding, err := cvLeafScalarUnsignedCanonicalBytesAfterValidation(&tamperedBlindingR, receivers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedBlindingR.DealerSignature, err = cvSignValidatorScalar(
+		dealerSec, cvDealerSignatureDomainScalar, hashBytes([]byte(cvDealerSignatureDomainScalar), unsignedBlinding),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireBlinding, err := cvLeafScalarCanonicalBytesAfterValidation(&tamperedBlindingR, receivers, validators)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cvDecodeLeafScalar(wireBlinding, context, receivers, validators); err == nil {
+		t.Fatal("DecodeLeaf accepted tampered SharedBlindingR with replayed ACKs")
+	}
 }

@@ -80,6 +80,77 @@ type cvDealerReceiverWitnessScalar struct {
 	BlindingCoin fr.Element
 }
 
+// cvDealerSharedRandomnessScalar holds the Kurosawa multi-recipient ElGamal
+// randomness shared across all receivers of one dealer's leaf, plus the
+// precomputed g^r points so per-receiver encryption skips all base-G1 coins.
+type cvDealerSharedRandomnessScalar struct {
+	scalarCoins  []fr.Element
+	blindingCoin fr.Element
+	scalarR      []bls12381.G1Affine
+	blindingR    bls12381.G1Affine
+}
+
+// cvLaneProofNoncesScalar holds per-receiver Schnorr nonces for P2P ownership
+// proofs. These MUST be sampled freshly for every receiver even when ElGamal
+// coins are shared.
+type cvLaneProofNoncesScalar struct {
+	coinNonces         []fr.Element
+	digitNonces        []fr.Element
+	blindingCoinNonce  fr.Element
+	blindingShareNonce fr.Element
+}
+
+func cvGenerateDealerSharedRandomnessScalar(chunks int) (*cvDealerSharedRandomnessScalar, error) {
+	if chunks <= 0 {
+		return nil, fmt.Errorf("invalid CV V2 dealer shared randomness dimensions")
+	}
+	scalarCoins := make([]fr.Element, chunks)
+	for chunk := 0; chunk < chunks; chunk++ {
+		if _, err := scalarCoins[chunk].SetRandom(); err != nil {
+			return nil, err
+		}
+	}
+	var blindingCoin fr.Element
+	if _, err := blindingCoin.SetRandom(); err != nil {
+		return nil, err
+	}
+	scalars := make([]fr.Element, chunks+1)
+	copy(scalars, scalarCoins)
+	scalars[chunks] = blindingCoin
+	points := bls12381.BatchScalarMultiplicationG1(&genG1, scalars)
+	return &cvDealerSharedRandomnessScalar{
+		scalarCoins:  scalarCoins,
+		blindingCoin: blindingCoin,
+		scalarR:      points[:chunks],
+		blindingR:    points[chunks],
+	}, nil
+}
+
+func cvGenerateFreshLaneNoncesScalar(chunks int) (*cvLaneProofNoncesScalar, error) {
+	if chunks <= 0 {
+		return nil, fmt.Errorf("invalid CV V2 lane proof nonce dimensions")
+	}
+	nonces := &cvLaneProofNoncesScalar{
+		coinNonces:  make([]fr.Element, chunks),
+		digitNonces: make([]fr.Element, chunks),
+	}
+	for chunk := 0; chunk < chunks; chunk++ {
+		if _, err := nonces.coinNonces[chunk].SetRandom(); err != nil {
+			return nil, err
+		}
+		if _, err := nonces.digitNonces[chunk].SetRandom(); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := nonces.blindingCoinNonce.SetRandom(); err != nil {
+		return nil, err
+	}
+	if _, err := nonces.blindingShareNonce.SetRandom(); err != nil {
+		return nil, err
+	}
+	return nonces, nil
+}
+
 // cvReceiverLaneRandomnessScalar separates fresh randomness from the group math so
 // both can be tested independently: generation order matches the historical
 // unbatched path, and computation consumes the exact same scalars.
@@ -138,13 +209,116 @@ func cvEncryptReceiverLanesScalar(
 	if err != nil {
 		return nil, nil, err
 	}
-	randomness, err := cvGenerateReceiverLaneRandomnessScalar(chunks)
+	shared, err := cvGenerateDealerSharedRandomnessScalar(chunks)
 	if err != nil {
 		return nil, nil, err
 	}
-	return cvComputeReceiverLaneOfferScalar(
-		context, dealerID, receiverID, receiverIndex, receiverPublicKey, scalar, blinding, randomness,
+	return cvEncryptReceiverLanesWithSharedRandomnessScalar(
+		context, dealerID, receiverID, receiverIndex, receiverPublicKey, scalar, blinding, shared,
 	)
+}
+
+func cvEncryptReceiverLanesWithSharedRandomnessScalar(
+	context *cvLeafContextScalar, dealerID, receiverID, receiverIndex int,
+	receiverPublicKey *bls12381.G1Affine, scalar, blinding fr.Element,
+	shared *cvDealerSharedRandomnessScalar,
+) (*cvReceiverLaneOfferScalar, *cvDealerReceiverWitnessScalar, error) {
+	if err := cvValidateReceiverBindingScalar(context, receiverID, receiverIndex, receiverPublicKey); err != nil ||
+		dealerID < 0 || shared == nil {
+		return nil, nil, fmt.Errorf("invalid CV V2 receiver lane input")
+	}
+	scalarDigits, err := cvScalarDigits(scalar, context.Profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	chunks := len(scalarDigits)
+	if len(shared.scalarCoins) != chunks || len(shared.scalarR) != chunks {
+		return nil, nil, fmt.Errorf("invalid CV V2 dealer shared randomness dimensions")
+	}
+	nonces, err := cvGenerateFreshLaneNoncesScalar(chunks)
+	if err != nil {
+		return nil, nil, err
+	}
+	h, err := cvPedersenBase()
+	if err != nil {
+		return nil, nil, err
+	}
+	var digitTable []bls12381.G1Affine
+	if context.Profile.chunkBits == 16 {
+		digitTable = cvGetBase16TableScalar().points
+	} else {
+		digitTable, err = cvDigitPointTable(context.Profile)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	weightedDigitNonce, err := cvWeightedScalarScalar(nonces.digitNonces, context.Profile.chunkBits)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Generator batch skips shared ElGamal coin base-G1 multiplications.
+	baseScalars := make([]fr.Element, 0, 2*chunks+3)
+	baseScalars = append(baseScalars, nonces.coinNonces...)
+	baseScalars = append(baseScalars, nonces.digitNonces...)
+	baseScalars = append(baseScalars, nonces.blindingCoinNonce, weightedDigitNonce, scalar)
+	// Receiver-key batch: chunk shared secrets, blinding shared secret, and
+	// per-receiver ownership cipher commitments.
+	keyScalars := make([]fr.Element, 0, 2*chunks+2)
+	keyScalars = append(keyScalars, shared.scalarCoins...)
+	keyScalars = append(keyScalars, shared.blindingCoin)
+	keyScalars = append(keyScalars, nonces.coinNonces...)
+	keyScalars = append(keyScalars, nonces.blindingCoinNonce)
+	basePoints := bls12381.BatchScalarMultiplicationG1(&genG1, baseScalars)
+	keyPoints := bls12381.BatchScalarMultiplicationG1(receiverPublicKey, keyScalars)
+	offer := &cvReceiverLaneOfferScalar{
+		ReceiverID: receiverID, ReceiverIndex: receiverIndex,
+		ScalarChunks: make([]cvElGamalCiphertext, chunks),
+	}
+	witness := &cvDealerReceiverWitnessScalar{
+		ScalarDigits: scalarDigits,
+		ScalarCoins:  append([]fr.Element(nil), shared.scalarCoins...),
+		Blinding:     blinding,
+		BlindingCoin: shared.blindingCoin,
+	}
+	var digitInt big.Int
+	for chunk, digit := range scalarDigits {
+		var digitPoint bls12381.G1Affine
+		if digitTable != nil {
+			digitPoint = digitTable[digit]
+		} else {
+			digitInt.SetUint64(digit)
+			digitPoint.ScalarMultiplication(&genG1, &digitInt)
+		}
+		offer.ScalarChunks[chunk].r = shared.scalarR[chunk]
+		offer.ScalarChunks[chunk].c.Add(&keyPoints[chunk], &digitPoint)
+	}
+	hBlinding := cvPointTimes(&h, &blinding)
+	offer.Blinding.r = shared.blindingR
+	offer.Blinding.c.Add(&keyPoints[chunks], &hBlinding)
+	offer.Evaluation.Add(&basePoints[2*chunks+2], &hBlinding)
+	proof := &cvOwnershipProofScalar{
+		ScalarCoinCommitments:   make([]bls12381.G1Affine, chunks),
+		ScalarCipherCommitments: make([]bls12381.G1Affine, chunks),
+		ScalarCoinResponses:     make([]fr.Element, chunks),
+		ScalarDigitResponses:    make([]fr.Element, chunks),
+	}
+	for chunk := 0; chunk < chunks; chunk++ {
+		proof.ScalarCoinCommitments[chunk] = basePoints[chunk]
+		proof.ScalarCipherCommitments[chunk].Add(&basePoints[chunks+chunk], &keyPoints[chunks+1+chunk])
+	}
+	hShare := cvPointTimes(&h, &nonces.blindingShareNonce)
+	proof.BlindingCoinCommitment = basePoints[2*chunks]
+	proof.BlindingCipherCommitment.Add(&keyPoints[2*chunks+1], &hShare)
+	proof.EvaluationCommitment.Add(&basePoints[2*chunks+1], &hShare)
+	if err := cvFinishOwnershipProofScalar(
+		context, dealerID, offer, receiverPublicKey, witness, proof,
+		nonces.coinNonces, nonces.digitNonces,
+		nonces.blindingCoinNonce, nonces.blindingShareNonce,
+	); err != nil {
+		return nil, nil, err
+	}
+	offer.Ownership = *proof
+	return offer, witness, nil
 }
 
 // cvComputeReceiverLaneOfferScalar builds a lane offer using batched fixed-base multiplication.

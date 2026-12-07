@@ -94,6 +94,8 @@ func cvAggVerifiedScalar(
 			ScalarChunks: make([]cvElGamalCiphertext, chunks),
 		}
 	}
+	aggSharedScalarR := make([]bls12381.G1Affine, chunks)
+	var aggSharedBlindingR bls12381.G1Affine
 	dealers := make(map[int]struct{}, len(leaves))
 	for leafIndex, leaf := range leaves {
 		if leaf == nil || len(leaf.Digest) != 32 || len(leaf.CoefficientCommitments) != context.SharingDegree+1 ||
@@ -104,6 +106,10 @@ func cvAggVerifiedScalar(
 			return nil, fmt.Errorf("duplicate CV V2 aggregate dealer")
 		}
 		dealers[leaf.DealerID] = struct{}{}
+		leafSharedScalarR, leafSharedBlindingR, sharedErr := cvLeafSharedRScalar(leaf, false)
+		if sharedErr != nil {
+			return nil, fmt.Errorf("invalid verified CV V2 aggregate component %d shared R: %w", leafIndex, sharedErr)
+		}
 		aggregate.Components[leafIndex] = cvAggregateComponentScalar{
 			DealerID: leaf.DealerID, LeafDigest: append([]byte(nil), leaf.Digest...),
 		}
@@ -112,21 +118,28 @@ func cvAggVerifiedScalar(
 				&aggregate.CoefficientCommitments[coefficient], &leaf.CoefficientCommitments[coefficient],
 			)
 		}
+		for chunk := 0; chunk < chunks; chunk++ {
+			aggSharedScalarR[chunk].Add(&aggSharedScalarR[chunk], &leafSharedScalarR[chunk])
+		}
+		aggSharedBlindingR.Add(&aggSharedBlindingR, &leafSharedBlindingR)
 		for receiverIndex := range aggregate.Receivers {
 			target := &aggregate.Receivers[receiverIndex]
 			source := &leaf.Receivers[receiverIndex].Offer
 			target.Evaluation.Add(&target.Evaluation, &source.Evaluation)
 			for chunk := 0; chunk < chunks; chunk++ {
-				target.ScalarChunks[chunk].r.Add(
-					&target.ScalarChunks[chunk].r, &source.ScalarChunks[chunk].r,
-				)
 				target.ScalarChunks[chunk].c.Add(
 					&target.ScalarChunks[chunk].c, &source.ScalarChunks[chunk].c,
 				)
 			}
-			target.Blinding.r.Add(&target.Blinding.r, &source.Blinding.r)
 			target.Blinding.c.Add(&target.Blinding.c, &source.Blinding.c)
 		}
+	}
+	for receiverIndex := range aggregate.Receivers {
+		target := &aggregate.Receivers[receiverIndex]
+		for chunk := 0; chunk < chunks; chunk++ {
+			target.ScalarChunks[chunk].r = aggSharedScalarR[chunk]
+		}
+		target.Blinding.r = aggSharedBlindingR
 	}
 	unsigned, err := cvAggregateScalarUnsignedCanonicalBytesAfterValidation(aggregate, context, params)
 	if err != nil {
@@ -151,6 +164,44 @@ func cvAggregateScalarUnsignedCanonicalBytesAfterValidation(
 	return cvAggregateScalarUnsignedCanonicalBytesMode(aggregate, context, params, false, false)
 }
 
+func cvAggregateSharedRScalar(
+	aggregate *cvAggregateScalar, chunks int, validatePoints bool,
+) ([]bls12381.G1Affine, bls12381.G1Affine, error) {
+	if aggregate == nil || len(aggregate.Receivers) == 0 || chunks <= 0 {
+		return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 aggregate shared R input")
+	}
+	first := &aggregate.Receivers[0]
+	if len(first.ScalarChunks) != chunks {
+		return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 aggregate shared scalar R dimensions")
+	}
+	sharedScalarR := make([]bls12381.G1Affine, chunks)
+	for chunk := 0; chunk < chunks; chunk++ {
+		sharedScalarR[chunk] = first.ScalarChunks[chunk].r
+		if validatePoints && !cvValidG1(&sharedScalarR[chunk], true) {
+			return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 aggregate shared scalar R")
+		}
+	}
+	sharedBlindingR := first.Blinding.r
+	if validatePoints && !cvValidG1(&sharedBlindingR, true) {
+		return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 aggregate shared blinding R")
+	}
+	for i := range aggregate.Receivers {
+		receiver := &aggregate.Receivers[i]
+		if len(receiver.ScalarChunks) != chunks {
+			return nil, bls12381.G1Affine{}, fmt.Errorf("invalid CV V2 aggregate ciphertext shape")
+		}
+		for chunk := 0; chunk < chunks; chunk++ {
+			if !receiver.ScalarChunks[chunk].r.Equal(&sharedScalarR[chunk]) {
+				return nil, bls12381.G1Affine{}, fmt.Errorf("CV V2 aggregate receiver %d scalar chunk %d R mismatch", i+1, chunk)
+			}
+		}
+		if !receiver.Blinding.r.Equal(&sharedBlindingR) {
+			return nil, bls12381.G1Affine{}, fmt.Errorf("CV V2 aggregate receiver %d blinding R mismatch", i+1)
+		}
+	}
+	return sharedScalarR, sharedBlindingR, nil
+}
+
 func cvAggregateScalarUnsignedCanonicalBytesMode(
 	aggregate *cvAggregateScalar, context *cvLeafContextScalar, params cvScalarParams,
 	validatePoints, validateEvaluations bool,
@@ -163,6 +214,10 @@ func cvAggregateScalarUnsignedCanonicalBytesMode(
 		return nil, fmt.Errorf("invalid CV V2 aggregate")
 	}
 	chunks, err := cvChunkCount(context.Profile)
+	if err != nil {
+		return nil, err
+	}
+	sharedScalarR, sharedBlindingR, err := cvAggregateSharedRScalar(aggregate, chunks, validatePoints)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +243,10 @@ func cvAggregateScalarUnsignedCanonicalBytesMode(
 	if err := cvWritePointVectorMode(&wire, aggregate.CoefficientCommitments, validatePoints); err != nil {
 		return nil, err
 	}
+	if err := cvWritePointVectorMode(&wire, sharedScalarR, validatePoints); err != nil {
+		return nil, err
+	}
+	cvWritePoint(&wire, &sharedBlindingR)
 	if err := cvWriteUint32(&wire, len(aggregate.Receivers)); err != nil {
 		return nil, err
 	}
@@ -206,7 +265,7 @@ func cvAggregateScalarUnsignedCanonicalBytesMode(
 		cvWriteUint64(&wire, uint64(receiver.ReceiverID))
 		cvWriteUint64(&wire, uint64(receiver.ReceiverIndex))
 		cvWritePoint(&wire, &receiver.Evaluation)
-		if len(receiver.ScalarChunks) != chunks || (validatePoints && !cvValidCiphertext(&receiver.Blinding)) {
+		if len(receiver.ScalarChunks) != chunks || (validatePoints && !cvValidG1(&receiver.Blinding.c, true)) {
 			return nil, fmt.Errorf("invalid CV V2 aggregate ciphertext shape")
 		}
 		if err := cvWriteUint32(&wire, chunks); err != nil {
@@ -214,12 +273,12 @@ func cvAggregateScalarUnsignedCanonicalBytesMode(
 		}
 		for chunk := range receiver.ScalarChunks {
 			ciphertext := &receiver.ScalarChunks[chunk]
-			if validatePoints && !cvValidCiphertext(ciphertext) {
+			if validatePoints && !cvValidG1(&ciphertext.c, true) {
 				return nil, fmt.Errorf("invalid CV V2 aggregate scalar ciphertext")
 			}
-			cvWriteCiphertext(&wire, ciphertext)
+			cvWritePoint(&wire, &ciphertext.c)
 		}
-		cvWriteCiphertext(&wire, &receiver.Blinding)
+		cvWritePoint(&wire, &receiver.Blinding.c)
 	}
 	return wire.Bytes(), nil
 }
@@ -308,13 +367,21 @@ func cvDecodeAggregateScalar(wire []byte, context *cvLeafContextScalar, params c
 	if err != nil {
 		return nil, err
 	}
-	receiverCount, err := unsigned.uint32()
-	if err != nil || receiverCount != len(context.NewRoster) {
-		return nil, fmt.Errorf("invalid CV V2 aggregate receiver count")
-	}
 	chunks, err := cvChunkCount(context.Profile)
 	if err != nil {
 		return nil, err
+	}
+	sharedScalarR, err := cvReadExactPointVector(unsigned, chunks, "V2 aggregate shared scalar R")
+	if err != nil {
+		return nil, err
+	}
+	sharedBlindingR, err := unsigned.point()
+	if err != nil {
+		return nil, fmt.Errorf("invalid CV V2 aggregate shared blinding R")
+	}
+	receiverCount, err := unsigned.uint32()
+	if err != nil || receiverCount != len(context.NewRoster) {
+		return nil, fmt.Errorf("invalid CV V2 aggregate receiver count")
 	}
 	aggregate.Receivers = make([]cvAggregateReceiverScalar, receiverCount)
 	for i := range aggregate.Receivers {
@@ -335,25 +402,22 @@ func cvDecodeAggregateScalar(wire []byte, context *cvLeafContextScalar, params c
 		if err := cvReadExactCount(unsigned, chunks, "V2 aggregate scalar chunks"); err != nil {
 			return nil, err
 		}
-		if err := cvRequireRemaining(unsigned, chunks+1, 2*bls12381.SizeOfG1AffineCompressed, "V2 aggregate ciphertexts"); err != nil {
+		if err := cvRequireRemaining(unsigned, chunks+1, bls12381.SizeOfG1AffineCompressed, "V2 aggregate ciphertexts"); err != nil {
 			return nil, err
 		}
 		receiver.ScalarChunks = make([]cvElGamalCiphertext, chunks)
 		for chunk := 0; chunk < chunks; chunk++ {
-			rPoint, pointErr := unsigned.point()
-			if pointErr != nil {
-				return nil, fmt.Errorf("invalid CV V2 aggregate scalar ciphertext R")
-			}
 			cPoint, pointErr := unsigned.point()
 			if pointErr != nil {
 				return nil, fmt.Errorf("invalid CV V2 aggregate scalar ciphertext W")
 			}
-			receiver.ScalarChunks[chunk] = cvElGamalCiphertext{r: rPoint, c: cPoint}
+			receiver.ScalarChunks[chunk] = cvElGamalCiphertext{r: sharedScalarR[chunk], c: cPoint}
 		}
-		receiver.Blinding, err = unsigned.ciphertext()
-		if err != nil {
+		blindingC, pointErr := unsigned.point()
+		if pointErr != nil {
 			return nil, fmt.Errorf("invalid CV V2 aggregate blinding ciphertext")
 		}
+		receiver.Blinding = cvElGamalCiphertext{r: sharedBlindingR, c: blindingC}
 	}
 	if unsigned.reader.Len() != 0 {
 		return nil, fmt.Errorf("trailing CV V2 aggregate bytes")

@@ -412,8 +412,13 @@ func cvLaneWireSizeScalar(domainBytes, chunks, ciphertextBytes int) int {
 func cvFallbackEvidenceWireSizeScalar(context *cvLeafContextScalar, chunks, fallbackCount int) (int, error) {
 	total := chunks * fallbackCount
 	pointBytes := bls12381.SizeOfG1AffineCompressed
-	linkBytes := cvFramedWireSizeScalar(len(cvFallbackLinkWireDomainScalar)) + 7*4 +
-		(4*total+3*fallbackCount)*pointBytes + 5*4 + (3*total+2*fallbackCount)*fr.Bytes
+	linkBytes := cvFramedWireSizeScalar(len(cvFallbackLinkWireDomainScalar)) +
+		fr.Bytes +
+		cvPointVectorWireSizeScalar(total) +
+		cvScalarVectorWireSizeScalar(chunks) +
+		fr.Bytes +
+		2*cvScalarVectorWireSizeScalar(total) +
+		cvScalarVectorWireSizeScalar(fallbackCount)
 	_, vectorSize, err := apvssCompactRangeDimensions(total, int(context.Profile.chunkBits))
 	if err != nil {
 		return 0, err

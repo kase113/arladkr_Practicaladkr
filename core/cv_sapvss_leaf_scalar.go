@@ -180,18 +180,13 @@ func cvCloneFallbackEvidenceScalar(evidence *cvFallbackEvidenceScalar) *cvFallba
 	out := &cvFallbackEvidenceScalar{
 		ReceiverIndices: append([]int(nil), evidence.ReceiverIndices...),
 		Link: cvFallbackLinkProofScalar{
-			DigitCommitments:          append([]bls12381.G1Affine(nil), evidence.Link.DigitCommitments...),
-			DigitOpeningCommitments:   append([]bls12381.G1Affine(nil), evidence.Link.DigitOpeningCommitments...),
-			ScalarCoinCommitments:     append([]bls12381.G1Affine(nil), evidence.Link.ScalarCoinCommitments...),
-			ScalarCipherCommitments:   append([]bls12381.G1Affine(nil), evidence.Link.ScalarCipherCommitments...),
-			BlindingCoinCommitments:   append([]bls12381.G1Affine(nil), evidence.Link.BlindingCoinCommitments...),
-			BlindingCipherCommitments: append([]bls12381.G1Affine(nil), evidence.Link.BlindingCipherCommitments...),
-			EvaluationCommitments:     append([]bls12381.G1Affine(nil), evidence.Link.EvaluationCommitments...),
-			DigitResponses:            append([]fr.Element(nil), evidence.Link.DigitResponses...),
-			DigitBlindResponses:       append([]fr.Element(nil), evidence.Link.DigitBlindResponses...),
-			ScalarCoinResponses:       append([]fr.Element(nil), evidence.Link.ScalarCoinResponses...),
-			BlindingCoinResponses:     append([]fr.Element(nil), evidence.Link.BlindingCoinResponses...),
-			BlindingShareResponses:    append([]fr.Element(nil), evidence.Link.BlindingShareResponses...),
+			Challenge:              evidence.Link.Challenge,
+			DigitCommitments:       append([]bls12381.G1Affine(nil), evidence.Link.DigitCommitments...),
+			ScalarCoinResponses:    append([]fr.Element(nil), evidence.Link.ScalarCoinResponses...),
+			BlindingCoinResponse:   evidence.Link.BlindingCoinResponse,
+			DigitResponses:         append([]fr.Element(nil), evidence.Link.DigitResponses...),
+			DigitBlindResponses:    append([]fr.Element(nil), evidence.Link.DigitBlindResponses...),
+			BlindingShareResponses: append([]fr.Element(nil), evidence.Link.BlindingShareResponses...),
 		},
 	}
 	compact := *evidence.Range.proof

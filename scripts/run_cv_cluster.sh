@@ -28,6 +28,7 @@ epoch_id="${RLADKR_CV_EPOCH_ID:-1}"
 # Formal paper runs must pass an explicit sampling target; smoke keeps the
 # historical flow-verification default.
 cv_failure_target="${RLADKR_CV_FAILURE_TARGET:-smoke}"
+protocol_mode="${RLADKR_PROTOCOL_MODE:-v2}"
 runs="${RLADKR_CV_RUNS:-1}"
 # All n node processes share one host in this harness. Keep the default at one
 # crypto worker per process so the benchmark does not oversubscribe the host;
@@ -129,6 +130,7 @@ if [[ -n "$route_send_timeout" ]]; then
 fi
 (cd "$repo_dir" && go build -buildvcs=false -o "$binary" ./cmd/rladkrbench)
 "$binary" -n "$n" -f "$f" -runs 1 -epoch "$epoch_id" -cv-keygen-only \
+  -protocol-mode "$protocol_mode" \
   -cv-public-key-dir "$public_dir" -cv-local-secret-dir "$generated_secret_dir"
 
 for ((i=0; i<n; i++)); do
@@ -212,6 +214,7 @@ for ((i=0; i<n; i++)); do
     export RLADKR_MVBA_PEER_WAIT_TARGET="$mvba_peer_wait_target"
     export RLADKR_MVBA_PEER_WAIT_MS="$mvba_peer_wait_ms"
     if timeout --foreground --kill-after=5s "$runner_timeout" "$binary" -n "$n" -f "$f" -runs "$runs" -epochs "$epochs" -epoch "$epoch_id" \
+      -protocol-mode "$protocol_mode" \
       -transport tcp-distributed -cv-failure-target "$cv_failure_target" \
       -bind-host 127.0.0.1 -base-port "$base_port" -start-at "$start_at" -timeout "$epoch_timeout" \
 			"${bench_timeout_args[@]}" \

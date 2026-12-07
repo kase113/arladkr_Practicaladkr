@@ -933,7 +933,7 @@ func (s *cvDirAServiceScalar) recoverAndVerifyComponentCached(
 	s.compInFlight[key] = inFlight
 	s.mu.Unlock()
 
-	payload, hints, recErr := s.oldService.recoverComponentForPurpose(
+	payload, hints, recErr := s.oldService.recoverComponentBalancedForPurpose(
 		ctx, &lock.Lock, nil, cvRecoveryProposerCatalogScalar, dealerID,
 	)
 	if ctx.Err() != nil || s.ctx.Err() != nil {
@@ -1127,7 +1127,7 @@ func (s *cvDirAServiceScalar) recoverAndVerifyBatchCached(
 					c.canceled = true
 					return
 				}
-				payload, hints, recErr := s.oldService.recoverComponentForPurpose(
+				payload, hints, recErr := s.oldService.recoverComponentBalancedForPurpose(
 					ctx, &locks[c.idx].Lock, nil, cvRecoveryProposerCatalogScalar, c.dealer,
 				)
 				<-ioSem

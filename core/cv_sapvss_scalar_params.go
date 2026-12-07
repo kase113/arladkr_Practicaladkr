@@ -5,7 +5,10 @@ import (
 	"math/big"
 )
 
-const cvSAPVSSScalarProtocolVersion = "cv-sapvss-v2-scalar-group"
+const (
+	cvSAPVSSScalarProtocolVersion = "cv-sapvss-v2-scalar-group"
+	cvDefaultScalarChunkBits      = 16
+)
 
 // cvScalarParams is the single source of derived scalar CV thresholds. New protocol
 // code must use this structure instead of reading the legacy FOld/FNew fields.
@@ -76,9 +79,9 @@ func cvDeriveScalarParams(cfg Config) (cvScalarParams, error) {
 		return cvScalarParams{}, fmt.Errorf("invalid CV V2 new-committee threshold")
 	}
 
-	// scalar CV fixes the concrete scalar encoding to B=2^8. cvProfile checks
+	// scalar CV fixes the concrete scalar encoding to B=2^16. cvProfile checks
 	// U=K(B-1)<q and the implementation's bounded-DLog capacity.
-	if _, _, _, err := cvProfile(cvChunkProfile{chunkBits: 8, maxComponents: componentCount}); err != nil {
+	if _, _, _, err := cvProfile(cvChunkProfile{chunkBits: cvDefaultScalarChunkBits, maxComponents: componentCount}); err != nil {
 		return cvScalarParams{}, fmt.Errorf("invalid CV V2 scalar bounds: %w", err)
 	}
 	proposerFailure, err := cvScalarProposerFailureBound(oldCount, c.OldFaults, c.CVProposerSampleSize)

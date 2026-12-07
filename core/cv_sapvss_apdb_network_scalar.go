@@ -2708,6 +2708,47 @@ func (s *cvAPDBNetworkServiceScalar) recoverComponentForPurpose(
 	return payload, collector.RecoveredHints(), nil
 }
 
+func (s *cvAPDBNetworkServiceScalar) recoverComponentBalancedForPurpose(
+	ctx context.Context, lock *cvAPDBLockScalar, bindingCheck func([]byte) error, purpose cvRecoveryPurposeScalar,
+	dealerID int,
+) ([]byte, []byte, error) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("RLADKR_COMPONENT_RECOVERY_SCHEDULE")), cvComponentRecoveryDealerFirstScalar) {
+		return s.recoverComponentForPurpose(ctx, lock, bindingCheck, purpose, dealerID)
+	}
+	if s == nil || ctx == nil || !cvMemberInRosterScalar(s.cfg.LocalNode, s.cfg.OldRoster) {
+		return nil, nil, fmt.Errorf("invalid CV V2 component recovery caller")
+	}
+	started := time.Now()
+	if purpose != cvRecoveryUnclassifiedScalar {
+		defer func() { s.recordRecoveryLatencyScalar(purpose, time.Since(started)) }()
+	}
+	request, err := cvAPDBLockScalarCanonicalBytes(lock)
+	if err != nil {
+		return nil, nil, err
+	}
+	collector, err := newCVAPDBRecoveryCollectorScalar(lock, s.cfg.OldRoster, s.cfg.DataShards, s.cfg.ShardBytes,
+		s.cfg.MaximumPayload, s.apdbSigner, bindingCheck)
+	if err != nil {
+		return nil, nil, err
+	}
+	recipients := collector.RequestRecipients()
+	orderedRecipients := sortedUnique(recipients)
+	localIdx := sort.SearchInts(orderedRecipients, s.cfg.LocalNode)
+	firstWave := cvBalancedComponentFirstWaveScalar(
+		recipients, s.cfg.DataShards+cvRecoveryFirstWaveHoldersScalar, localIdx, dealerID,
+	)
+	waves := []cvRecoveryRequestWaveScalar{{
+		recipients:    firstWave,
+		responseGrace: cvBalancedRecoveryResponseGraceScalar(len(s.cfg.OldRoster)),
+	}}
+	payload, err := s.runRecoveryWithSchedule(ctx, cvTagAPDBRecoverGetScalar, request, string(lock.InstanceDigest),
+		collector, false, purpose, waves)
+	if err != nil {
+		return nil, nil, err
+	}
+	return payload, collector.RecoveredHints(), nil
+}
+
 func (s *cvAPDBNetworkServiceScalar) RecoverAggregate(
 	ctx context.Context, requestWire []byte, bindingCheck func([]byte) error,
 ) ([]byte, error) {
@@ -2806,16 +2847,29 @@ func (s *cvAPDBNetworkServiceScalar) recoverAndRecordComponentSourceScalar(
 }
 
 const (
-	cvRecoveryFirstWaveHoldersScalar        = 3
-	cvAggregateRecoveryFirstWaveExtraScalar = 3
-	cvRecoveryResponseGraceScalar           = 500 * time.Millisecond
-	cvComponentDirectGraceDefaultScalar     = 250 * time.Millisecond
-	cvComponentDirectGraceLargeScalar       = 500 * time.Millisecond
-	cvComponentRecoveryHedgedScalar         = "hedged"
-	cvComponentRecoveryDealerFirstScalar    = "dealer-first"
-	cvComponentDealerResponseNormalScalar   = "normal"
-	cvComponentDealerResponseDropScalar     = "drop"
+	cvRecoveryFirstWaveHoldersScalar         = 3
+	cvAggregateRecoveryFirstWaveExtraScalar  = 3
+	cvRecoveryResponseGraceScalar            = 500 * time.Millisecond
+	cvComponentDirectGraceDefaultScalar      = 250 * time.Millisecond
+	cvComponentDirectGraceLargeScalar        = 500 * time.Millisecond
+	cvComponentRecoveryHedgedScalar          = "hedged"
+	cvComponentRecoveryDealerFirstScalar     = "dealer-first"
+	cvComponentRecoveryBalancedHoldersScalar = "balanced-holders"
+	cvComponentDealerResponseNormalScalar    = "normal"
+	cvComponentDealerResponseDropScalar      = "drop"
 )
+
+func cvBalancedRecoveryResponseGraceScalar(n int) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("RLADKR_RECOVERY_RESPONSE_GRACE_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 10 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	if n >= 16 {
+		return 2000 * time.Millisecond
+	}
+	return 500 * time.Millisecond
+}
 
 func cvComponentRecoveryScheduleScalar() string {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("RLADKR_COMPONENT_RECOVERY_SCHEDULE")),
@@ -2924,6 +2978,23 @@ func cvRecoveryFirstWaveScalar(recipients []int, count, rotateBy, dealer int) []
 		wave = append(wave, member)
 	}
 	return wave
+}
+
+func cvBalancedComponentFirstWaveScalar(recipients []int, count, rotateBy, dealer int) []int {
+	if count <= 0 || len(recipients) == 0 {
+		return nil
+	}
+	ordered := sortedUnique(recipients)
+	m := len(ordered)
+	if m == 0 {
+		return nil
+	}
+	if count > m {
+		count = m
+	}
+	rotation := (((rotateBy%m)*7+(dealer%m)*13)%m + m) % m
+	rotated := append(append([]int(nil), ordered[rotation:]...), ordered[:rotation]...)
+	return append([]int(nil), rotated[:count]...)
 }
 
 func cvSendRecoveryRequestsWithRetryScalar(

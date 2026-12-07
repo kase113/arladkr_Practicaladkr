@@ -251,7 +251,7 @@ func (s *cvAPDBNetworkServiceScalar) BuildLeafMaterialScalar(ctx context.Context
 		return nil, s.ctx.Err()
 	case <-pending.ready:
 	}
-	if grace := cvACKSettleGraceScalar(); grace > 0 {
+	if grace := cvACKSettleGraceForCommitteeScalar(len(s.cfg.NewRoster)); grace > 0 {
 		timer := time.NewTimer(grace)
 		select {
 		case <-ctx.Done():

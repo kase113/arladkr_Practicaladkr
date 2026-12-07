@@ -27,6 +27,25 @@ func cvACKSettleGraceScalar() time.Duration {
 	return time.Duration(milliseconds) * time.Millisecond
 }
 
+func cvACKSettleGraceForCommitteeScalar(n int) time.Duration {
+	defaultGrace := cvDefaultACKSettleGraceScalar
+	if n >= 32 {
+		defaultGrace = 1500 * time.Millisecond
+	}
+	raw := strings.TrimSpace(os.Getenv("RLADKR_ACK_SETTLE_GRACE_MS"))
+	if raw == "" {
+		return defaultGrace
+	}
+	milliseconds, err := strconv.Atoi(raw)
+	if err != nil || milliseconds < 0 {
+		return defaultGrace
+	}
+	if milliseconds > 5000 {
+		milliseconds = 5000
+	}
+	return time.Duration(milliseconds) * time.Millisecond
+}
+
 func cvLeafVerifyWorkers(jobs int) int {
 	if jobs <= 1 {
 		return jobs

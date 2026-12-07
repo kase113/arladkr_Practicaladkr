@@ -113,7 +113,7 @@ func cvDeriveDirAParams(cfg Config) (cvScalarParams, CVDirAKappaReport, error) {
 	if err != nil {
 		return cvScalarParams{}, CVDirAKappaReport{}, err
 	}
-	if _, _, _, err := cvProfile(cvChunkProfile{chunkBits: 8, maxComponents: report.Kappa}); err != nil {
+	if _, _, _, err := cvProfile(cvChunkProfile{chunkBits: cvDefaultScalarChunkBits, maxComponents: report.Kappa}); err != nil {
 		return cvScalarParams{}, CVDirAKappaReport{}, err
 	}
 	return cvScalarParams{

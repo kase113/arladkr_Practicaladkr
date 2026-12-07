@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	"math/rand"
 	"testing"
 
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
@@ -435,5 +436,151 @@ func TestCVReceiverLanesScalarBatchedMatchesLegacyImplementation(t *testing.T) {
 		if !batchedWitness.ScalarCoins[chunk].Equal(&legacyWitness.ScalarCoins[chunk]) {
 			t.Fatalf("witness coin %d differs", chunk)
 		}
+	}
+}
+
+func TestCVScalarBoundedDLogBase16ACKAndAggregate(t *testing.T) {
+	h, err := cvPedersenBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointFor := func(base *bls12381.G1Affine, v uint64) bls12381.G1Affine {
+		var p bls12381.G1Affine
+		p.ScalarMultiplication(base, new(big.Int).SetUint64(v))
+		return p
+	}
+	rng := rand.New(rand.NewSource(20261207))
+
+	t.Run("ack_bound_65535", func(t *testing.T) {
+		const bound = uint64(65535)
+		solver := cvNewBoundedDLogSolverForBaseScalar(&genG1, bound)
+		if solver.step != 65536 || solver.maxGiant != 0 {
+			t.Fatalf("unexpected ACK solver params: step=%d maxGiant=%d", solver.step, solver.maxGiant)
+		}
+		cases := []uint64{0, 1, 2, 255, 256, 65534, 65535}
+		for i := 0; i < 16; i++ {
+			cases = append(cases, uint64(rng.Intn(65536)))
+		}
+		for _, want := range cases {
+			p := pointFor(&genG1, want)
+			got, ok := solver.solve(&p)
+			if !ok || got != want {
+				t.Fatalf("solve(%d*G) = (%d, %v), want (%d, true)", want, got, ok, want)
+			}
+		}
+		for _, bad := range []uint64{65536, 65537, 131072} {
+			p := pointFor(&genG1, bad)
+			if got, ok := solver.solve(&p); ok {
+				t.Fatalf("solve(%d*G) unexpectedly succeeded with %d", bad, got)
+			}
+		}
+		if got, ok := solver.solve(&h); ok {
+			t.Fatalf("solve(H) unexpectedly succeeded with %d", got)
+		}
+		if got, ok := solver.solve(nil); ok {
+			t.Fatalf("solve(nil) unexpectedly succeeded with %d", got)
+		}
+	})
+
+	t.Run("aggregate_bound_n1024", func(t *testing.T) {
+		const bound = uint64(342) * 65535
+		solver := cvNewBoundedDLogSolverForBaseScalar(&genG1, bound)
+		if solver.step != 65536 || solver.maxGiant != bound/65536 {
+			t.Fatalf("unexpected aggregate solver params: step=%d maxGiant=%d", solver.step, solver.maxGiant)
+		}
+		cases := []uint64{0, 1, 65535, 65536, 65537, 100 * 65535, bound - 1, bound}
+		for i := 0; i < 8; i++ {
+			cases = append(cases, uint64(rng.Int63n(int64(bound)+1)))
+		}
+		for _, want := range cases {
+			p := pointFor(&genG1, want)
+			got, ok := solver.solve(&p)
+			if !ok || got != want {
+				t.Fatalf("solve(%d*G) = (%d, %v), want (%d, true)", want, got, ok, want)
+			}
+		}
+		for _, bad := range []uint64{bound + 1, bound + 2, bound + 65536} {
+			p := pointFor(&genG1, bad)
+			if got, ok := solver.solve(&p); ok {
+				t.Fatalf("solve(%d*G) unexpectedly succeeded with %d", bad, got)
+			}
+		}
+		if got, ok := solver.solve(&h); ok {
+			t.Fatalf("solve(H) unexpectedly succeeded with %d", got)
+		}
+	})
+
+	t.Run("dynamic_fallback", func(t *testing.T) {
+		small := cvNewBoundedDLogSolverForBaseScalar(&genG1, 254)
+		for _, want := range []uint64{0, 1, 254} {
+			p := pointFor(&genG1, want)
+			if got, ok := small.solve(&p); !ok || got != want {
+				t.Fatalf("small solver(%d) = (%d, %v)", want, got, ok)
+			}
+		}
+		if p := pointFor(&genG1, 255); func() bool { _, ok := small.solve(&p); return ok }() {
+			t.Fatal("small solver accepted 255 > bound 254")
+		}
+
+		nonGen := cvNewBoundedDLogSolverForBaseScalar(&h, 300)
+		for _, want := range []uint64{0, 1, 299, 300} {
+			p := pointFor(&h, want)
+			if got, ok := nonGen.solve(&p); !ok || got != want {
+				t.Fatalf("non-gen solver(%d) = (%d, %v)", want, got, ok)
+			}
+		}
+		if p := pointFor(&h, 301); func() bool { _, ok := nonGen.solve(&p); return ok }() {
+			t.Fatal("non-gen solver accepted 301 > bound 300")
+		}
+	})
+}
+
+func TestCVReceiverLanesScalarChunkBits16TableMatchesDecryption(t *testing.T) {
+	baseCtx, dealer, receiverID, receiverIndex, secret, publicKey, scalar, blinding := cvReceiverLanesScalarFixture(t)
+	ctx := *baseCtx
+	ctx.Profile = cvChunkProfile{chunkBits: 16, maxComponents: 342}
+
+	chunks, err := cvChunkCount(ctx.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunks != 16 {
+		t.Fatalf("expected 16 chunks for chunkBits=16, got %d", chunks)
+	}
+	randomness, err := cvGenerateReceiverLaneRandomnessScalar(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, witness, err := cvComputeReceiverLaneOfferScalar(
+		&ctx, dealer, receiverID, receiverIndex, &publicKey, scalar, blinding, randomness,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chunk, digit := range witness.ScalarDigits {
+		var wantDigit, wantShared, wantC bls12381.G1Affine
+		wantDigit.ScalarMultiplication(&genG1, new(big.Int).SetUint64(digit))
+		wantShared.ScalarMultiplication(&publicKey, randomness.scalarCoins[chunk].BigInt(new(big.Int)))
+		wantC.Add(&wantShared, &wantDigit)
+		if !offer.ScalarChunks[chunk].c.Equal(&wantC) {
+			t.Fatalf("chunkBits=16 chunk %d ciphertext mismatch against reference ScalarMultiplication", chunk)
+		}
+	}
+	if err := cvVerifyOwnershipScalar(&ctx, dealer, offer, &publicKey); err != nil {
+		t.Fatalf("verify chunkBits=16 ownership proof: %v", err)
+	}
+	recoveredScalar, recoveredBlinding, err := cvVerifyAndDecryptReceiverLanesScalar(
+		&ctx, dealer, offer, &publicKey, secret,
+	)
+	if err != nil {
+		t.Fatalf("decrypt chunkBits=16 receiver lanes: %v", err)
+	}
+	h, err := cvPedersenBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBlinding := cvPointTimes(&h, &blinding)
+	if !recoveredScalar.Equal(&scalar) || !recoveredBlinding.Equal(&wantBlinding) {
+		t.Fatal("chunkBits=16 decryption did not recover scalar/blinding")
 	}
 }

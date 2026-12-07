@@ -156,7 +156,7 @@ func cvLoadEpochRuntimeScalar(cfg Config) (*cvEpochRuntimeScalar, error) {
 		OldRoster: append([]int(nil), c.OldCommittee...), NewRoster: append([]int(nil), c.NewCommittee...),
 		ReceiverRegistryDigest: append([]byte(nil), receivers.registryDigest...),
 		SharingDegree:          params.newShareDegree,
-		Profile:                cvChunkProfile{chunkBits: 8, maxComponents: params.componentCount},
+		Profile:                cvChunkProfile{chunkBits: cvDefaultScalarChunkBits, maxComponents: params.componentCount},
 	}
 	if _, err := cvLeafContextScalarCanonicalBytes(context); err != nil {
 		return nil, fmt.Errorf("build CV V2 leaf context: %w", err)

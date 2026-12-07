@@ -827,3 +827,76 @@ func TestCVDirAParamsQuorumIntersectionAtNonTightCommittees(t *testing.T) {
 		}
 	}
 }
+
+func TestCVDirABalancedComponentFirstWaveScalar(t *testing.T) {
+	recipients := make([]int, 16)
+	for i := range recipients {
+		recipients[i] = i
+	}
+	dealer := 5
+	count := 7
+
+	// Distinct callers rotate across holders and do not all put dealer first.
+	firstHolders := make(map[int]struct{}, len(recipients))
+	dealerFirstCount := 0
+	for caller := 0; caller < len(recipients); caller++ {
+		wave := cvBalancedComponentFirstWaveScalar(recipients, count, caller, dealer)
+		if len(wave) != count {
+			t.Fatalf("caller=%d len=%d want %d", caller, len(wave), count)
+		}
+		firstHolders[wave[0]] = struct{}{}
+		if wave[0] == dealer {
+			dealerFirstCount++
+		}
+		seen := make(map[int]struct{}, len(wave))
+		for _, id := range wave {
+			if _, dup := seen[id]; dup {
+				t.Fatalf("caller=%d duplicate recipient %d in wave %v", caller, id, wave)
+			}
+			seen[id] = struct{}{}
+		}
+	}
+	if len(firstHolders) < 8 {
+		t.Fatalf("callers did not rotate across holders: distinct first holders=%d", len(firstHolders))
+	}
+	if dealerFirstCount > 1 {
+		t.Fatalf("dealer=%d was placed first for %d callers (expected at most 1)", dealer, dealerFirstCount)
+	}
+
+	// Count is clamped to len(unique(recipients)); negative rotateBy/dealer work safely.
+	clamped := cvBalancedComponentFirstWaveScalar([]int{3, 1, 2, 1}, 10, -3, -5)
+	if len(clamped) != 3 {
+		t.Fatalf("clamped len=%d want 3 (wave=%v)", len(clamped), clamped)
+	}
+	if got := cvBalancedComponentFirstWaveScalar(nil, 5, 0, 0); got != nil {
+		t.Fatalf("empty recipients returned %v, want nil", got)
+	}
+	if got := cvBalancedComponentFirstWaveScalar(recipients, 0, 0, 0); got != nil {
+		t.Fatalf("zero count returned %v, want nil", got)
+	}
+}
+
+func TestCVDirAACKSettleGraceForCommitteeScalar(t *testing.T) {
+	t.Setenv("RLADKR_ACK_SETTLE_GRACE_MS", "")
+	if got := cvACKSettleGraceForCommitteeScalar(16); got != 250*time.Millisecond {
+		t.Fatalf("n=16 default ACK settle grace=%s, want 250ms", got)
+	}
+	if got := cvACKSettleGraceForCommitteeScalar(64); got != 1500*time.Millisecond {
+		t.Fatalf("n=64 default ACK settle grace=%s, want 1500ms", got)
+	}
+	t.Setenv("RLADKR_ACK_SETTLE_GRACE_MS", "3000")
+	if got := cvACKSettleGraceForCommitteeScalar(16); got != 3000*time.Millisecond {
+		t.Fatalf("n=16 configured ACK settle grace=%s, want 3000ms", got)
+	}
+	if got := cvACKSettleGraceForCommitteeScalar(64); got != 3000*time.Millisecond {
+		t.Fatalf("n=64 configured ACK settle grace=%s, want 3000ms", got)
+	}
+	t.Setenv("RLADKR_ACK_SETTLE_GRACE_MS", "8000")
+	if got := cvACKSettleGraceForCommitteeScalar(64); got != 5000*time.Millisecond {
+		t.Fatalf("n=64 capped ACK settle grace=%s, want 5000ms", got)
+	}
+	t.Setenv("RLADKR_ACK_SETTLE_GRACE_MS", "0")
+	if got := cvACKSettleGraceForCommitteeScalar(64); got != 0 {
+		t.Fatalf("n=64 disabled ACK settle grace=%s, want 0", got)
+	}
+}

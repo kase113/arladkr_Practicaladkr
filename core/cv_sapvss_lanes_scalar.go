@@ -5,12 +5,52 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"sync"
 
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 )
 
-const cvOwnershipProofChallengeScalar = "ARL-CV-sAPVSS/v2-scalar-group/ownership-proof/challenge"
+const (
+	cvOwnershipProofChallengeScalar = "ARL-CV-sAPVSS/v2-scalar-group/ownership-proof/challenge"
+	cvBase16TableSizeScalar         = 1 << 16
+)
+
+type cvBase16TableScalar struct {
+	points   []bls12381.G1Affine
+	babies   map[[bls12381.SizeOfG1AffineCompressed]byte]uint64
+	negGiant bls12381.G1Affine
+}
+
+var (
+	cvBase16TableOnceScalar sync.Once
+	cvBase16TableValScalar  cvBase16TableScalar
+)
+
+func cvGetBase16TableScalar() *cvBase16TableScalar {
+	cvBase16TableOnceScalar.Do(func() {
+		jac := make([]bls12381.G1Jac, cvBase16TableSizeScalar)
+		jac[1].FromAffine(&genG1)
+		for i := 2; i < cvBase16TableSizeScalar; i++ {
+			jac[i] = jac[i-1]
+			jac[i].AddMixed(&genG1)
+		}
+		points := bls12381.BatchJacobianToAffineG1(jac)
+		babies := make(map[[bls12381.SizeOfG1AffineCompressed]byte]uint64, cvBase16TableSizeScalar)
+		for j := range points {
+			babies[cvPointKey(&points[j])] = uint64(j)
+		}
+		var giant, negGiant bls12381.G1Affine
+		giant.Add(&points[cvBase16TableSizeScalar-1], &genG1)
+		negGiant.Neg(&giant)
+		cvBase16TableValScalar = cvBase16TableScalar{
+			points:   points,
+			babies:   babies,
+			negGiant: negGiant,
+		}
+	})
+	return &cvBase16TableValScalar
+}
 
 type cvOwnershipProofScalar struct {
 	ScalarCoinCommitments    []bls12381.G1Affine
@@ -130,9 +170,14 @@ func cvComputeReceiverLaneOfferScalar(
 	if err != nil {
 		return nil, nil, err
 	}
-	digitTable, err := cvDigitPointTable(context.Profile)
-	if err != nil {
-		return nil, nil, err
+	var digitTable []bls12381.G1Affine
+	if context.Profile.chunkBits == 16 {
+		digitTable = cvGetBase16TableScalar().points
+	} else {
+		digitTable, err = cvDigitPointTable(context.Profile)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	weightedDigitNonce, err := cvWeightedScalarScalar(randomness.digitNonces, context.Profile.chunkBits)
 	if err != nil {
@@ -610,18 +655,33 @@ func cvWeightedScalarScalar(values []fr.Element, chunkBits uint) (fr.Element, er
 type cvBoundedDLogSolverScalar struct {
 	bound         uint64
 	width         uint64
+	step          uint64
+	maxGiant      uint64
 	babies        map[[bls12381.SizeOfG1AffineCompressed]byte]uint64
 	negativeGiant bls12381.G1Affine
 }
 
 func cvNewBoundedDLogSolverForBaseScalar(base *bls12381.G1Affine, bound uint64) *cvBoundedDLogSolverScalar {
+	if base != nil && base.Equal(&genG1) && bound >= 255 {
+		tbl := cvGetBase16TableScalar()
+		step := uint64(cvBase16TableSizeScalar)
+		maxGiant := bound / step
+		return &cvBoundedDLogSolverScalar{
+			bound:         bound,
+			width:         maxGiant,
+			step:          step,
+			maxGiant:      maxGiant,
+			babies:        tbl.babies,
+			negativeGiant: tbl.negGiant,
+		}
+	}
 	rangeSize := bound + 1
 	width := uint64(math.Ceil(math.Sqrt(float64(rangeSize))))
 	for width*width < rangeSize {
 		width++
 	}
 	solver := &cvBoundedDLogSolverScalar{
-		bound: bound, width: width,
+		bound: bound, width: width, step: width, maxGiant: width,
 		babies: make(map[[bls12381.SizeOfG1AffineCompressed]byte]uint64, width),
 	}
 	var current bls12381.G1Affine
@@ -642,14 +702,16 @@ func (solver *cvBoundedDLogSolverScalar) solve(target *bls12381.G1Affine) (uint6
 	}
 	var candidate bls12381.G1Affine
 	candidate.Set(target)
-	for i := uint64(0); i <= solver.width; i++ {
+	for i := uint64(0); i <= solver.maxGiant; i++ {
 		if j, ok := solver.babies[cvPointKey(&candidate)]; ok {
-			value := i*solver.width + j
+			value := i*solver.step + j
 			if value <= solver.bound {
 				return value, true
 			}
 		}
-		candidate.Add(&candidate, &solver.negativeGiant)
+		if i < solver.maxGiant {
+			candidate.Add(&candidate, &solver.negativeGiant)
+		}
 	}
 	return 0, false
 }

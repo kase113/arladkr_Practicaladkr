@@ -14,7 +14,7 @@ import (
 const (
 	cvDirAMaterializeWorkers = 2
 	cvDirAPrefixBatchCap     = 16
-	cvDirAPullLocksCooldown  = 150 * time.Millisecond
+	cvDirAPullLocksCooldown  = 1000 * time.Millisecond
 )
 
 type cvDirACompCacheEntry struct {
@@ -105,13 +105,14 @@ type cvDirAServiceScalar struct {
 	certifiedPools    map[int]cvDirAFreezeEchoScalar
 	firstFreezeSent   bool
 
-	permCoinShare  []byte
-	permCoinShares map[int][]byte
-	permCoinSig    []byte
-	permOrder      []int
-	permRank       map[int]int
-	permReady      chan struct{}
-	permClosed     bool
+	permCoinShare   []byte
+	permCoinShares  map[int][]byte
+	permCoinReplied map[int]struct{}
+	permCoinSig     []byte
+	permOrder       []int
+	permRank        map[int]int
+	permReady       chan struct{}
+	permClosed      bool
 
 	compCache    map[string]*cvDirACompCacheEntry
 	compInFlight map[string]*cvDirACompInFlight
@@ -124,10 +125,11 @@ type cvDirAServiceScalar struct {
 	aggMatInFlight map[string]*cvDirAMatInFlight
 	aggSharesByKey map[string]map[int][]byte
 
-	aggDone       *cvDirAAgreementObjectScalar
-	aggDoneWire   []byte
-	aggDoneReady  chan struct{}
-	aggDoneClosed bool
+	aggDone        *cvDirAAgreementObjectScalar
+	aggDoneWire    []byte
+	aggDoneReady   chan struct{}
+	aggDoneClosed  bool
+	aggDoneReplied map[int]struct{}
 
 	wg sync.WaitGroup
 }
@@ -156,6 +158,7 @@ func newCVDirAServiceScalar(
 		ownPoolCertShares:   make(map[int][]byte, len(oldService.cfg.OldRoster)),
 		certifiedPools:      make(map[int]cvDirAFreezeEchoScalar, len(oldService.cfg.OldRoster)),
 		permCoinShares:      make(map[int][]byte, len(oldService.cfg.OldRoster)),
+		permCoinReplied:     make(map[int]struct{}, len(oldService.cfg.OldRoster)),
 		permReady:           make(chan struct{}),
 		compCache:           make(map[string]*cvDirACompCacheEntry, len(oldService.cfg.OldRoster)),
 		compInFlight:        make(map[string]*cvDirACompInFlight, len(oldService.cfg.OldRoster)),
@@ -166,6 +169,7 @@ func newCVDirAServiceScalar(
 		aggMatInFlight:      make(map[string]*cvDirAMatInFlight, 8),
 		aggSharesByKey:      make(map[string]map[int][]byte, 8),
 		aggDoneReady:        make(chan struct{}),
+		aggDoneReplied:      make(map[int]struct{}, len(oldService.cfg.OldRoster)),
 	}
 	heap.Init(&s.aggQueue)
 	for w := 0; w < cvDirAMaterializeWorkers; w++ {
@@ -631,20 +635,35 @@ func (s *cvDirAServiceScalar) handlePermCoinShare(msg Message) {
 	if err != nil || !bytes.Equal(parsed.ContextDigest, s.ctxDigest) {
 		return
 	}
+	s.mu.Lock()
+	_, alreadyHad := s.permCoinShares[msg.From]
+	if alreadyHad {
+		var replyShare []byte
+		if msg.From != s.oldService.cfg.LocalNode && len(s.permCoinShare) != 0 {
+			if _, replied := s.permCoinReplied[msg.From]; !replied {
+				s.permCoinReplied[msg.From] = struct{}{}
+				replyShare = append([]byte(nil), s.permCoinShare...)
+			}
+		}
+		s.mu.Unlock()
+		if len(replyShare) != 0 {
+			if wire, wErr := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
+				ContextDigest: s.ctxDigest, Signature: replyShare,
+			}); wErr == nil {
+				_ = s.oldService.sendPriorityAsync(msg.From, cvTagDirAPermCoinShareScalar, wire, nil)
+			}
+		}
+		return
+	}
+	s.mu.Unlock()
+
 	if !cvDirAVerifyPermCoinShareScalar(s.ctxDigest, msg.From, parsed.Signature, s.oldService.controlSigner, s.params) {
 		return
 	}
-	var recoveredSig []byte
-	var order []int
-	var rank map[int]int
-	var replyShare []byte
 
 	s.mu.Lock()
-	_, alreadyHad := s.permCoinShares[msg.From]
-	if !alreadyHad {
+	if _, alreadyHad = s.permCoinShares[msg.From]; !alreadyHad {
 		s.permCoinShares[msg.From] = append([]byte(nil), parsed.Signature...)
-	} else if msg.From != s.oldService.cfg.LocalNode && len(s.permCoinShare) != 0 {
-		replyShare = append([]byte(nil), s.permCoinShare...)
 	}
 	canRecover := len(s.permCoinSig) == 0 && len(s.permCoinShares) >= s.oldService.controlSigner.Threshold()
 	var shareSnapshot map[int][]byte
@@ -656,21 +675,13 @@ func (s *cvDirAServiceScalar) handlePermCoinShare(msg Message) {
 	}
 	s.mu.Unlock()
 
-	if len(replyShare) != 0 {
-		if wire, wErr := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
-			ContextDigest: s.ctxDigest, Signature: replyShare,
-		}); wErr == nil {
-			_ = s.oldService.sendPriorityAsync(msg.From, cvTagDirAPermCoinShareScalar, wire, nil)
-		}
-	}
-
 	if canRecover {
-		recoveredSig, err = cvDirARecoverPermCoinScalar(s.ctxDigest, shareSnapshot, s.oldService.controlSigner, s.params)
+		recoveredSig, err := cvDirARecoverPermCoinScalar(s.ctxDigest, shareSnapshot, s.oldService.controlSigner, s.params)
 		if err == nil {
-			order, rank, err = cvDirAPermutationFromCoinScalar(s.oldService.cfg.OldRoster, recoveredSig)
-		}
-		if err == nil {
-			s.setPermutation(recoveredSig, order, rank)
+			order, rank, pErr := cvDirAPermutationFromCoinScalar(s.oldService.cfg.OldRoster, recoveredSig)
+			if pErr == nil {
+				s.setPermutation(recoveredSig, order, rank)
+			}
 		}
 	}
 }
@@ -739,9 +750,15 @@ func (s *cvDirAServiceScalar) enqueueAggRequest(from int, req cvDirAAggReqScalar
 
 	s.mu.Lock()
 	if s.aggDone != nil {
-		doneWire := append([]byte(nil), s.aggDoneWire...)
+		var doneWire []byte
+		if from >= 0 && from != s.oldService.cfg.LocalNode && len(s.aggDoneWire) != 0 {
+			if _, replied := s.aggDoneReplied[from]; !replied {
+				s.aggDoneReplied[from] = struct{}{}
+				doneWire = append([]byte(nil), s.aggDoneWire...)
+			}
+		}
 		s.mu.Unlock()
-		if from >= 0 && from != s.oldService.cfg.LocalNode && len(doneWire) != 0 {
+		if len(doneWire) != 0 {
 			_ = s.oldService.sendPriorityAsync(from, cvTagDirAAggDoneScalar, doneWire, nil)
 		}
 		return
@@ -1517,6 +1534,8 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 	localNode := s.oldService.cfg.LocalNode
 
 	// Phase A.1: Two-step pool freezing (PoolLock -> PoolCert -> freeze).
+	var lockReqAttempt, certReqAttempt int
+	var nextLockReqAt, nextCertReqAt time.Time
 	for {
 		s.mu.Lock()
 		frozen := s.frozen
@@ -1586,17 +1605,13 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 		if len(ownLock) == 0 {
 			// Step 1: Collect n_o - f_o PoolLock shares.
 			req := cvDirAPoolLockReqScalar{ContextDigest: s.ctxDigest, ProposerID: localNode, Bitmap: ownBmp}
-			s.processPoolLockReq(localNode, &req)
-			reqWire, err := cvDirAPoolLockReqCanonicalBytes(&req)
-			if err != nil {
-				return nil, err
-			}
-			for _, member := range s.oldService.cfg.OldRoster {
-				if member != localNode {
-					if _, have := lockShares[member]; !have {
-						_ = s.oldService.sendPriorityAsync(member, cvTagDirAPoolLockReqScalar, reqWire, nil)
-					}
+			if _, haveLocal := lockShares[localNode]; !haveLocal {
+				s.processPoolLockReq(localNode, &req)
+				s.mu.Lock()
+				if sig, ok := s.ownPoolLockShares[localNode]; ok {
+					lockShares[localNode] = sig
 				}
+				s.mu.Unlock()
 			}
 			if len(lockShares) >= s.oldService.controlSigner.Threshold() {
 				lockStmt := cvDirAPoolLockStatementScalar(s.ctxDigest, localNode, ownPD)
@@ -1610,17 +1625,28 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 					s.mu.Unlock()
 				}
 			}
+			if len(ownLock) == 0 {
+				now := time.Now()
+				if !now.Before(nextLockReqAt) {
+					reqWire, err := cvDirAPoolLockReqCanonicalBytes(&req)
+					if err != nil {
+						return nil, err
+					}
+					for _, member := range s.oldService.cfg.OldRoster {
+						if member != localNode {
+							if _, have := lockShares[member]; !have {
+								_ = s.oldService.sendPriorityAsync(member, cvTagDirAPoolLockReqScalar, reqWire, nil)
+							}
+						}
+					}
+					nextLockReqAt = now.Add(cvControlRetryDelayScalar(lockReqAttempt))
+					lockReqAttempt++
+				}
+			}
 		}
 
 		if len(ownLock) != 0 {
 			// Step 2: Collect n_o - f_o PoolCert shares before freeze.
-			certReq := cvDirAPoolCertReqScalar{
-				ContextDigest: s.ctxDigest, ProposerID: localNode, PoolDigest: ownPD, PoolLock: ownLock,
-			}
-			certReqWire, err := cvDirAPoolCertReqCanonicalBytes(&certReq)
-			if err != nil {
-				return nil, err
-			}
 			// Sign local PoolCert share iff still not frozen.
 			s.mu.Lock()
 			_, alreadyCertSigned := s.poolCertSigned[localNode]
@@ -1643,13 +1669,6 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 					s.mu.Unlock()
 				}
 			}
-			for _, member := range s.oldService.cfg.OldRoster {
-				if member != localNode {
-					if _, have := certShares[member]; !have {
-						_ = s.oldService.sendPriorityAsync(member, cvTagDirAPoolCertReqScalar, certReqWire, nil)
-					}
-				}
-			}
 			if len(certShares) >= s.oldService.controlSigner.Threshold() {
 				certStmt := cvDirAPoolCertStatementScalar(s.ctxDigest, localNode, ownPD, ownLock)
 				poolCert, recErr := s.oldService.controlSigner.Recover(cvDirAPoolCertDomain, certStmt, certShares)
@@ -1662,9 +1681,36 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 					break
 				}
 			}
+			now := time.Now()
+			if !now.Before(nextCertReqAt) {
+				certReq := cvDirAPoolCertReqScalar{
+					ContextDigest: s.ctxDigest, ProposerID: localNode, PoolDigest: ownPD, PoolLock: ownLock,
+				}
+				certReqWire, err := cvDirAPoolCertReqCanonicalBytes(&certReq)
+				if err != nil {
+					return nil, err
+				}
+				for _, member := range s.oldService.cfg.OldRoster {
+					if member != localNode {
+						if _, have := certShares[member]; !have {
+							_ = s.oldService.sendPriorityAsync(member, cvTagDirAPoolCertReqScalar, certReqWire, nil)
+						}
+					}
+				}
+				nextCertReqAt = now.Add(cvControlRetryDelayScalar(certReqAttempt))
+				certReqAttempt++
+			}
 		}
 
-		timer := time.NewTimer(cvControlRetryIntervalScalar)
+		activeNext := nextLockReqAt
+		if len(ownLock) != 0 {
+			activeNext = nextCertReqAt
+		}
+		wait := time.Until(activeNext)
+		if wait <= 0 {
+			wait = cvControlRetryIntervalScalar
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			_ = timer.Stop()
@@ -1719,18 +1765,33 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 		initialCoinShare = append([]byte(nil), s.permCoinShare...)
 		s.mu.Unlock()
 	}
-	if len(initialCoinShare) != 0 {
-		if msgWire, mErr := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
-			ContextDigest: s.ctxDigest, Signature: initialCoinShare,
-		}); mErr == nil {
-			for _, m := range s.oldService.cfg.OldRoster {
-				if m != localNode {
-					_ = s.oldService.sendPriorityAsync(m, cvTagDirAPermCoinShareScalar, msgWire, nil)
+
+	s.mu.Lock()
+	initialPermReady := len(s.permCoinSig) != 0
+	var initialMissingCoin []int
+	if !initialPermReady && len(initialCoinShare) != 0 {
+		initialMissingCoin = make([]int, 0, len(s.oldService.cfg.OldRoster))
+		for _, m := range s.oldService.cfg.OldRoster {
+			if m != localNode {
+				if _, ok := s.permCoinShares[m]; !ok {
+					initialMissingCoin = append(initialMissingCoin, m)
 				}
 			}
 		}
 	}
+	s.mu.Unlock()
+	if len(initialMissingCoin) != 0 {
+		if msgWire, mErr := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
+			ContextDigest: s.ctxDigest, Signature: initialCoinShare,
+		}); mErr == nil {
+			for _, m := range initialMissingCoin {
+				_ = s.oldService.sendPriorityAsync(m, cvTagDirAPermCoinShareScalar, msgWire, nil)
+			}
+		}
+	}
 
+	coinAttempt := 1
+	nextCoinAt := time.Now().Add(cvControlRetryDelayScalar(coinAttempt))
 	for {
 		s.mu.Lock()
 		permReady := len(s.permCoinSig) != 0
@@ -1764,14 +1825,26 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 				}
 			}
 		}
-		if msgWire, mErr := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
-			ContextDigest: s.ctxDigest, Signature: coinShare,
-		}); mErr == nil {
-			for _, m := range missingCoin {
-				_ = s.oldService.sendPriorityAsync(m, cvTagDirAPermCoinShareScalar, msgWire, nil)
-			}
+		if _, done := s.getAggDoneWire(); done != nil {
+			break
 		}
-		timer := time.NewTimer(cvControlRetryIntervalScalar)
+		now := time.Now()
+		if !now.Before(nextCoinAt) && len(missingCoin) != 0 && len(coinShare) != 0 {
+			if msgWire, mErr := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
+				ContextDigest: s.ctxDigest, Signature: coinShare,
+			}); mErr == nil {
+				for _, m := range missingCoin {
+					_ = s.oldService.sendPriorityAsync(m, cvTagDirAPermCoinShareScalar, msgWire, nil)
+				}
+			}
+			coinAttempt++
+			nextCoinAt = now.Add(cvControlRetryDelayScalar(coinAttempt))
+		}
+		wait := time.Until(nextCoinAt)
+		if wait <= 0 {
+			wait = cvControlRetryDelayScalar(coinAttempt)
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			_ = timer.Stop()
@@ -1781,11 +1854,16 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 			return nil, s.ctx.Err()
 		case <-s.permReady:
 			_ = timer.Stop()
+		case <-s.aggDoneReady:
+			_ = timer.Stop()
 		case <-timer.C:
 		}
 	}
 
 	// Phase A.3: Shared prefix self-materialization on the lowest-pi-rank certified pool.
+	lastAggProposer := -1
+	aggReqAttempt := 0
+	var nextAggReqAt time.Time
 	for {
 		if _, done := s.getAggDoneWire(); done != nil {
 			return done, nil
@@ -1805,21 +1883,39 @@ func (s *cvDirAServiceScalar) RunPreAgreement(ctx context.Context) (*cvDirAAgree
 		s.mu.Unlock()
 
 		if bestEcho != nil {
-			req := cvDirAAggReqScalar{
-				ContextDigest: s.ctxDigest, ProposerID: bestEcho.ProposerID,
-				Bitmap: bestEcho.Bitmap, PoolLock: bestEcho.PoolLock, PoolCert: bestEcho.PoolCert,
-			}
-			s.enqueueAggRequest(localNode, req)
-			if reqWire, err := cvDirAAggReqCanonicalBytes(&req); err == nil {
-				for _, m := range s.oldService.cfg.OldRoster {
-					if m != localNode {
-						_ = s.oldService.sendPriorityAsync(m, cvTagDirAAggReqScalar, reqWire, nil)
+			now := time.Now()
+			proposerChanged := bestEcho.ProposerID != lastAggProposer
+			if proposerChanged || !now.Before(nextAggReqAt) {
+				if proposerChanged {
+					aggReqAttempt = 0
+					lastAggProposer = bestEcho.ProposerID
+				}
+				req := cvDirAAggReqScalar{
+					ContextDigest: s.ctxDigest, ProposerID: bestEcho.ProposerID,
+					Bitmap: bestEcho.Bitmap, PoolLock: bestEcho.PoolLock, PoolCert: bestEcho.PoolCert,
+				}
+				s.enqueueAggRequest(localNode, req)
+				if reqWire, err := cvDirAAggReqCanonicalBytes(&req); err == nil {
+					for _, m := range s.oldService.cfg.OldRoster {
+						if m != localNode {
+							_ = s.oldService.sendPriorityAsync(m, cvTagDirAAggReqScalar, reqWire, nil)
+						}
 					}
 				}
+				nextAggReqAt = now.Add(cvControlRetryDelayScalar(aggReqAttempt))
+				aggReqAttempt++
 			}
 		}
 
-		timer := time.NewTimer(250 * time.Millisecond)
+		wait := cvControlRetryIntervalScalar
+		if !nextAggReqAt.IsZero() {
+			if d := time.Until(nextAggReqAt); d > 0 {
+				wait = d
+			} else {
+				wait = cvControlRetryDelayScalar(aggReqAttempt)
+			}
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			_ = timer.Stop()

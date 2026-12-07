@@ -194,6 +194,15 @@ func TestCVCompletedScalarExchangeRepliesToLatePeer(t *testing.T) {
 		pendingScalarShares: make(map[string]*cvPendingScalarSharesScalar),
 		outbound:            make(chan cvOutboundMessageScalar, 1),
 	}
+	mutated := append([]byte(nil), peerWire...)
+	mutated[len(mutated)-1] ^= 1
+	service.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: mutated})
+	select {
+	case <-service.outbound:
+		t.Fatal("completed scalar exchange replied to an invalid late-peer share")
+	default:
+	}
+
 	service.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peerWire})
 	select {
 	case reply := <-service.outbound:
@@ -204,35 +213,49 @@ func TestCVCompletedScalarExchangeRepliesToLatePeer(t *testing.T) {
 		t.Fatal("completed scalar exchange did not reply to a valid late peer")
 	}
 
-	mutated := append([]byte(nil), peerWire...)
-	mutated[len(mutated)-1] ^= 1
-	service.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: mutated})
+	service.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peerWire})
 	select {
 	case <-service.outbound:
-		t.Fatal("completed scalar exchange replied to an invalid late-peer share")
+		t.Fatal("completed scalar exchange replied more than once to the same peer")
 	default:
 	}
 
-	pending := &cvPendingScalarSharesScalar{
-		aggregate: aggregate,
-		outputs:   map[int]*cvScalarShareOutputScalar{outputs[1].ReceiverID: outputs[1]},
-		wires:     map[int][]byte{outputs[1].ReceiverID: append([]byte(nil), peerWire...)},
-		ready:     make(chan struct{}, 1),
+	service2 := &cvAPDBNetworkServiceScalar{
+		ctx: ctx,
+		cfg: cvAPDBNetworkServiceConfigScalar{
+			LeafContext: leafContext, Receivers: receivers, Params: params,
+		},
+		localScalarOutputs: map[string][]byte{key: localWire},
+		scalarAggregates:   map[string]*cvAggregateScalar{key: aggregate},
+		pendingScalarShares: map[string]*cvPendingScalarSharesScalar{
+			key: {
+				aggregate: aggregate,
+				outputs:   map[int]*cvScalarShareOutputScalar{outputs[1].ReceiverID: outputs[1]},
+				wires:     map[int][]byte{outputs[1].ReceiverID: append([]byte(nil), peerWire...)},
+				ready:     make(chan struct{}, 1),
+			},
+		},
+		outbound: make(chan cvOutboundMessageScalar, 1),
 	}
-	service.pendingScalarShares[key] = pending
-	service.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peerWire})
+	service2.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: mutated})
 	select {
-	case reply := <-service.outbound:
+	case <-service2.outbound:
+		t.Fatal("mutated scalar-share retry used the exact-wire fast path")
+	default:
+	}
+	service2.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peerWire})
+	select {
+	case reply := <-service2.outbound:
 		if !bytes.Equal(reply.payload, localWire) {
 			t.Fatal("exact scalar-share retry returned the wrong local share")
 		}
 	default:
 		t.Fatal("exact scalar-share retry did not use the verified-wire fast path")
 	}
-	service.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: mutated})
+	service2.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peerWire})
 	select {
-	case <-service.outbound:
-		t.Fatal("mutated scalar-share retry used the exact-wire fast path")
+	case <-service2.outbound:
+		t.Fatal("exact scalar-share retry replied more than once to the same peer")
 	default:
 	}
 }

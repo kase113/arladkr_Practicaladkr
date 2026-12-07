@@ -407,12 +407,14 @@ type cvAPDBNetworkServiceScalar struct {
 	decisionLocalShares                 map[string][]byte
 	decisionLocalShareWires             map[string][]byte
 	decisionCertificates                map[string][]byte
+	decisionShareReplied                map[string]map[int]struct{}
 	verifiedHandoffWire                 []byte
 	acceptedHandoff                     []byte
 	handoffReady                        chan struct{}
 	localScalarOutputs                  map[string][]byte
 	scalarAggregates                    map[string]*cvAggregateScalar
 	pendingScalarShares                 map[string]*cvPendingScalarSharesScalar
+	scalarShareReplied                  map[string]map[int]struct{}
 	pendingLaneACKsScalar               *cvPendingLaneACKsScalar
 	componentRefsScalar                 map[int]cvComponentRefScalar
 	verifiedComponentsScalar            map[int]cvVerifiedComponentScalar
@@ -545,10 +547,12 @@ func newCVAPDBNetworkServiceScalar(
 		decisionLocalShares:                 make(map[string][]byte),
 		decisionLocalShareWires:             make(map[string][]byte),
 		decisionCertificates:                make(map[string][]byte),
+		decisionShareReplied:                make(map[string]map[int]struct{}),
 		handoffReady:                        make(chan struct{}, 1),
 		localScalarOutputs:                  make(map[string][]byte),
 		scalarAggregates:                    make(map[string]*cvAggregateScalar),
 		pendingScalarShares:                 make(map[string]*cvPendingScalarSharesScalar),
+		scalarShareReplied:                  make(map[string]map[int]struct{}),
 		componentRefsScalar:                 make(map[int]cvComponentRefScalar, cfg.Params.poolSize),
 		verifiedComponentsScalar:            make(map[int]cvVerifiedComponentScalar, cfg.Params.poolSize),
 		verifiedComponentCalls:              make(map[int]*cvVerifiedComponentCallScalar),
@@ -2203,6 +2207,11 @@ func (s *cvAPDBNetworkServiceScalar) FinalizeDecisionHeaderAndARC(
 	if err := cvVerifyHandoffScalar(handoff, s.cfg.ExpectedContext, s.apdbSigner, s.controlSigner); err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	if len(s.decisionCertificates[key]) == 0 {
+		s.decisionCertificates[key] = append([]byte(nil), decCert...)
+	}
+	s.mu.Unlock()
 	handoffWire, err := cvHandoffScalarCanonicalBytes(handoff)
 	if err != nil {
 		return nil, err
@@ -4233,6 +4242,36 @@ func (s *cvAPDBNetworkServiceScalar) handleValidationResult(msg Message) {
 	s.mu.Unlock()
 }
 
+func (s *cvAPDBNetworkServiceScalar) decisionReplyWireLocked(key string, statement []byte, peer int) []byte {
+	if peer == s.cfg.LocalNode {
+		return nil
+	}
+	if replied := s.decisionShareReplied[key]; replied != nil {
+		if _, ok := replied[peer]; ok {
+			return nil
+		}
+	}
+	localShareWire := append([]byte(nil), s.decisionLocalShareWires[key]...)
+	if len(localShareWire) == 0 {
+		if localShare := s.decisionLocalShares[key]; len(localShare) != 0 {
+			localShareWire, _ = cvDecisionShareScalarCanonicalBytes(
+				&cvDecisionShareScalar{Statement: statement, Signature: localShare},
+			)
+		}
+	}
+	if len(localShareWire) == 0 {
+		return nil
+	}
+	if s.decisionShareReplied == nil {
+		s.decisionShareReplied = make(map[string]map[int]struct{})
+	}
+	if s.decisionShareReplied[key] == nil {
+		s.decisionShareReplied[key] = make(map[int]struct{}, len(s.cfg.OldRoster))
+	}
+	s.decisionShareReplied[key][peer] = struct{}{}
+	return localShareWire
+}
+
 func (s *cvAPDBNetworkServiceScalar) handleDecisionShare(msg Message) {
 	share, err := cvDecodeDecisionShareScalar(msg.Body)
 	if err != nil {
@@ -4241,52 +4280,39 @@ func (s *cvAPDBNetworkServiceScalar) handleDecisionShare(msg Message) {
 	key := string(share.Statement)
 	s.mu.Lock()
 	pending := s.pendingDecisions[key]
-	localShare := append([]byte(nil), s.decisionLocalShares[key]...)
-	localShareWire := append([]byte(nil), s.decisionLocalShareWires[key]...)
-	duplicate := false
+	decided := len(s.decisionCertificates[key]) != 0
+	alreadySeen := false
 	if pending != nil {
-		_, duplicate = pending.shares[msg.From]
+		_, alreadySeen = pending.shares[msg.From]
 	}
-	s.mu.Unlock()
-	if duplicate {
-		if len(localShareWire) == 0 && len(localShare) != 0 {
-			localShareWire, _ = cvDecisionShareScalarCanonicalBytes(
-				&cvDecisionShareScalar{Statement: share.Statement, Signature: localShare},
-			)
-		}
-		if len(localShareWire) != 0 {
-			_ = s.sendPriorityAsync(msg.From, cvTagDecisionShareScalar, localShareWire, nil)
+	if alreadySeen || (pending == nil && decided) {
+		replyWire := s.decisionReplyWireLocked(key, share.Statement, msg.From)
+		s.mu.Unlock()
+		if len(replyWire) != 0 {
+			_ = s.sendPriorityAsync(msg.From, cvTagDecisionShareScalar, replyWire, nil)
 		}
 		return
 	}
+	s.mu.Unlock()
 	if !s.controlSigner.VerifyShare(
 		msg.From, cvDecisionCertificateScalarDomain, share.Statement, share.Signature,
 	) {
 		return
 	}
 	s.mu.Lock()
-	if s.pendingDecisions[key] != pending {
-		s.mu.Unlock()
-		return
-	}
+	pending = s.pendingDecisions[key]
 	if pending != nil {
-		if _, duplicate = pending.shares[msg.From]; !duplicate {
+		if _, exists := pending.shares[msg.From]; !exists {
 			pending.shares[msg.From] = append([]byte(nil), share.Signature...)
 		}
 		if len(pending.shares) >= s.controlSigner.Threshold() {
 			cvNotifyAPDBScalar(pending.ready)
 		}
 	}
+	replyWire := s.decisionReplyWireLocked(key, share.Statement, msg.From)
 	s.mu.Unlock()
-	if len(localShare) != 0 {
-		if len(localShareWire) == 0 {
-			localShareWire, _ = cvDecisionShareScalarCanonicalBytes(
-				&cvDecisionShareScalar{Statement: share.Statement, Signature: localShare},
-			)
-		}
-		if len(localShareWire) != 0 {
-			_ = s.sendPriorityAsync(msg.From, cvTagDecisionShareScalar, localShareWire, nil)
-		}
+	if len(replyWire) != 0 {
+		_ = s.sendPriorityAsync(msg.From, cvTagDecisionShareScalar, replyWire, nil)
 	}
 }
 
@@ -4332,6 +4358,25 @@ func (s *cvAPDBNetworkServiceScalar) handleHandoff(msg Message) {
 	s.mu.Unlock()
 }
 
+func (s *cvAPDBNetworkServiceScalar) scalarReplyWireLocked(key string, localWire []byte, peer int) []byte {
+	if peer == s.cfg.LocalNode || len(localWire) == 0 {
+		return nil
+	}
+	if replied := s.scalarShareReplied[key]; replied != nil {
+		if _, ok := replied[peer]; ok {
+			return nil
+		}
+	}
+	if s.scalarShareReplied == nil {
+		s.scalarShareReplied = make(map[string]map[int]struct{})
+	}
+	if s.scalarShareReplied[key] == nil {
+		s.scalarShareReplied[key] = make(map[int]struct{}, len(s.cfg.NewRoster))
+	}
+	s.scalarShareReplied[key][peer] = struct{}{}
+	return localWire
+}
+
 func (s *cvAPDBNetworkServiceScalar) handleAggregateShare(msg Message) {
 	if s.cfg.LeafContext == nil || s.cfg.Receivers == nil {
 		return
@@ -4353,33 +4398,38 @@ func (s *cvAPDBNetworkServiceScalar) handleAggregateShare(msg Message) {
 	pending := s.pendingScalarShares[key]
 	aggregate := s.scalarAggregates[key]
 	localWire := append([]byte(nil), s.localScalarOutputs[key]...)
-	duplicate := false
-	if pending != nil {
-		if previous := pending.wires[msg.From]; len(previous) != 0 {
-			duplicate = bytes.Equal(previous, msg.Body)
+	if aggregate == nil || len(localWire) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	_, alreadyReplied := s.scalarShareReplied[key][msg.From]
+	if pending == nil {
+		if alreadyReplied {
+			s.mu.Unlock()
+			return
 		}
+	} else if previous := pending.wires[msg.From]; len(previous) != 0 {
+		if alreadyReplied || !bytes.Equal(previous, msg.Body) {
+			s.mu.Unlock()
+			return
+		}
+		replyWire := s.scalarReplyWireLocked(key, localWire, msg.From)
+		s.mu.Unlock()
+		if len(replyWire) != 0 {
+			_ = s.sendAsync(msg.From, cvTagAggregateShareScalar, replyWire, nil)
+		}
+		return
 	}
 	s.mu.Unlock()
-	if aggregate == nil || len(localWire) == 0 {
-		return
-	}
-	if duplicate {
-		_ = s.sendAsync(msg.From, cvTagAggregateShareScalar, localWire, nil)
-		return
-	}
 	output, err := cvDecodeScalarShareOutputScalar(
 		msg.Body, aggregate, s.cfg.LeafContext, s.cfg.Params, s.cfg.Receivers,
 	)
 	if err != nil || output.ReceiverID != msg.From {
 		return
 	}
-	if pending != nil {
-		s.mu.Lock()
-		if s.pendingScalarShares[key] != pending {
-			s.mu.Unlock()
-			return
-		}
-		if _, duplicate = pending.outputs[msg.From]; !duplicate {
+	s.mu.Lock()
+	if s.pendingScalarShares[key] == pending && pending != nil {
+		if _, exists := pending.outputs[msg.From]; !exists {
 			pending.outputs[msg.From] = output
 		}
 		if pending.wires == nil {
@@ -4391,9 +4441,12 @@ func (s *cvAPDBNetworkServiceScalar) handleAggregateShare(msg Message) {
 		if len(pending.outputs) >= s.cfg.Params.newShareThreshold {
 			cvNotifyAPDBScalar(pending.ready)
 		}
-		s.mu.Unlock()
 	}
-	_ = s.sendAsync(msg.From, cvTagAggregateShareScalar, localWire, nil)
+	replyWire := s.scalarReplyWireLocked(key, localWire, msg.From)
+	s.mu.Unlock()
+	if len(replyWire) != 0 {
+		_ = s.sendAsync(msg.From, cvTagAggregateShareScalar, replyWire, nil)
+	}
 }
 
 func (s *cvAPDBNetworkServiceScalar) send(to int, tag string, payload []byte) error {

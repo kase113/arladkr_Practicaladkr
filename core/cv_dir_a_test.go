@@ -900,3 +900,304 @@ func TestCVDirAACKSettleGraceForCommitteeScalar(t *testing.T) {
 		t.Fatalf("n=64 disabled ACK settle grace=%s, want 0", got)
 	}
 }
+
+func TestCVDirAPermCoinAndAggDoneReplyOncePerPeer(t *testing.T) {
+	cfg, rt, ctxDigest := cvDirATestRuntimeFixture(t, 4, 1, 2, "smoke")
+	transport := newCVRouterTestTransport(append(append([]int(nil), cfg.OldCommittee...), cfg.NewCommittee...), 4096)
+	t.Cleanup(func() { _ = transport.Close() })
+
+	_, dirA := newDirATestService(t, 0, cfg, rt, transport)
+
+	localShare, err := cvDirASignPermCoinShareScalar(ctxDigest, 0, rt.controlSigner, rt.params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	share1, err := cvDirASignPermCoinShareScalar(ctxDigest, 1, rt.controlSigner, rt.params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	share2, err := cvDirASignPermCoinShareScalar(ctxDigest, 2, rt.controlSigner, rt.params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire1, err := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
+		ContextDigest: ctxDigest, Signature: share1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire2, err := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
+		ContextDigest: ctxDigest, Signature: share2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSig1 := append([]byte(nil), share1...)
+	badSig1[0] ^= 0xff
+	badWire1, err := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
+		ContextDigest: ctxDigest, Signature: badSig1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSig2 := append([]byte(nil), share2...)
+	badSig2[0] ^= 0xff
+	badWire2, err := cvDirAPermCoinShareMsgCanonicalBytes(&cvDirAPermCoinShareMsgScalar{
+		ContextDigest: ctxDigest, Signature: badSig2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dirA.mu.Lock()
+	dirA.permCoinShare = append([]byte(nil), localShare...)
+	dirA.permCoinShares[0] = append([]byte(nil), localShare...)
+	dirA.mu.Unlock()
+
+	// Peer 1: first valid share records share (no reply); duplicates (even with corrupted
+	// signature bytes) skip BLS verify and reply at most once.
+	dirA.handlePermCoinShare(Message{From: 1, To: 0, Tag: cvTagDirAPermCoinShareScalar, Body: wire1})
+	dirA.handlePermCoinShare(Message{From: 1, To: 0, Tag: cvTagDirAPermCoinShareScalar, Body: badWire1})
+	dirA.handlePermCoinShare(Message{From: 1, To: 0, Tag: cvTagDirAPermCoinShareScalar, Body: badWire1})
+	dirA.handlePermCoinShare(Message{From: 1, To: 0, Tag: cvTagDirAPermCoinShareScalar, Body: wire1})
+
+	// Peer 2: first valid share, then corrupted duplicates -> replies once to peer 2.
+	dirA.handlePermCoinShare(Message{From: 2, To: 0, Tag: cvTagDirAPermCoinShareScalar, Body: wire2})
+	dirA.handlePermCoinShare(Message{From: 2, To: 0, Tag: cvTagDirAPermCoinShareScalar, Body: badWire2})
+	dirA.handlePermCoinShare(Message{From: 2, To: 0, Tag: cvTagDirAPermCoinShareScalar, Body: wire2})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && transport.sentCount(cvTagDirAPermCoinShareScalar) < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := transport.sentCount(cvTagDirAPermCoinShareScalar); got != 2 {
+		t.Fatalf("handlePermCoinShare sent %d replies, want 2 (1 per peer)", got)
+	}
+	dirA.mu.Lock()
+	repliedCoinPeers := len(dirA.permCoinReplied)
+	dirA.mu.Unlock()
+	if repliedCoinPeers != 2 {
+		t.Fatalf("permCoinReplied count=%d, want 2", repliedCoinPeers)
+	}
+
+	// Now set aggDone and verify enqueueAggRequest replies AGG_DONE at most once per peer.
+	bmp, _ := cvDirAEncodePoolBitmap(cfg.OldCommittee, []int{0, 1, 2})
+	pd := cvDirAPoolDigestScalar(ctxDigest, 1, bmp)
+	dummyObj := &cvDirAAgreementObjectScalar{
+		Header: cvAggregateHeaderScalar{
+			ContextDigest: ctxDigest, ProposerID: 1, PoolDigest: pd,
+			SelectionDigest: hashBytes([]byte("s")),
+			AggregateDigest: hashBytes([]byte("a")), PayloadDigest: hashBytes([]byte("p")),
+			APDBInstance: hashBytes([]byte("i")), APDBRoot: hashBytes([]byte("r")),
+		},
+		SelectedDealersDigest: hashBytes([]byte("sel")),
+		PoolBitmap:            bmp, PoolLock: []byte{1}, PoolCert: []byte{2},
+		AggCert: cvAPDBLockScalar{InstanceDigest: hashBytes([]byte("i")), Root: hashBytes([]byte("r")), Certificate: []byte{3}},
+	}
+	dirA.setAggDone(dummyObj, []byte("done-wire"))
+	aggReq := cvDirAAggReqScalar{
+		ContextDigest: ctxDigest, ProposerID: 2, Bitmap: bmp, PoolLock: []byte{1}, PoolCert: []byte{2},
+	}
+	dirA.enqueueAggRequest(0, aggReq) // self: 0 replies
+	dirA.enqueueAggRequest(1, aggReq)
+	dirA.enqueueAggRequest(1, aggReq)
+	dirA.enqueueAggRequest(1, aggReq)
+	dirA.enqueueAggRequest(2, aggReq)
+	dirA.enqueueAggRequest(2, aggReq)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && transport.sentCount(cvTagDirAAggDoneScalar) < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := transport.sentCount(cvTagDirAAggDoneScalar); got != 2 {
+		t.Fatalf("enqueueAggRequest sent %d AGG_DONE replies, want 2 (1 per peer)", got)
+	}
+	dirA.mu.Lock()
+	repliedDonePeers := len(dirA.aggDoneReplied)
+	dirA.mu.Unlock()
+	if repliedDonePeers != 2 {
+		t.Fatalf("aggDoneReplied count=%d, want 2", repliedDonePeers)
+	}
+}
+
+func TestCVDirADecisionAndAggregateShareReplyOncePerKeyAndPeer(t *testing.T) {
+	cfg, rt, _ := cvDirATestRuntimeFixture(t, 4, 1, 2, "smoke")
+	transport := newCVRouterTestTransport(append(append([]int(nil), cfg.OldCommittee...), cfg.NewCommittee...), 4096)
+	t.Cleanup(func() { _ = transport.Close() })
+
+	svc, _ := newDirATestService(t, 0, cfg, rt, transport)
+	if svc.decisionShareReplied == nil || svc.scalarShareReplied == nil {
+		t.Fatal("newCVAPDBNetworkServiceScalar did not initialize reply tracking maps")
+	}
+
+	// Part 1: handleDecisionShare replies at most once per (key, peer) on duplicates
+	// and when pending == nil after completion.
+	statement := hashBytes([]byte("dira-decision-statement"))
+	decKey := string(statement)
+	localDecSig, err := rt.controlSigner.SignShare(0, cvDecisionCertificateScalarDomain, statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localDecWire, err := cvDecisionShareScalarCanonicalBytes(&cvDecisionShareScalar{
+		Statement: statement, Signature: localDecSig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer1DecSig, err := rt.controlSigner.SignShare(1, cvDecisionCertificateScalarDomain, statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer1DecWire, err := cvDecisionShareScalarCanonicalBytes(&cvDecisionShareScalar{
+		Statement: statement, Signature: peer1DecSig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPeer1DecSig := append([]byte(nil), peer1DecSig...)
+	badPeer1DecSig[0] ^= 0xff
+	badPeer1DecWire, err := cvDecisionShareScalarCanonicalBytes(&cvDecisionShareScalar{
+		Statement: statement, Signature: badPeer1DecSig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer2DecSig, err := rt.controlSigner.SignShare(2, cvDecisionCertificateScalarDomain, statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPeer2DecSig := append([]byte(nil), peer2DecSig...)
+	badPeer2DecSig[0] ^= 0xff
+	badPeer2DecWire, err := cvDecisionShareScalarCanonicalBytes(&cvDecisionShareScalar{
+		Statement: statement, Signature: badPeer2DecSig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pendingDec := &cvPendingDecisionScalar{
+		statement: statement,
+		shares:    map[int][]byte{0: append([]byte(nil), localDecSig...)},
+		ready:     make(chan struct{}, 1),
+	}
+	svc.mu.Lock()
+	svc.pendingDecisions[decKey] = pendingDec
+	svc.decisionLocalShares[decKey] = append([]byte(nil), localDecSig...)
+	svc.decisionLocalShareWires[decKey] = append([]byte(nil), localDecWire...)
+	svc.mu.Unlock()
+
+	// Active pending: peer 1 valid share, followed by corrupted duplicates -> 1 reply total.
+	svc.handleDecisionShare(Message{From: 1, To: 0, Tag: cvTagDecisionShareScalar, Body: peer1DecWire})
+	svc.handleDecisionShare(Message{From: 1, To: 0, Tag: cvTagDecisionShareScalar, Body: badPeer1DecWire})
+	svc.handleDecisionShare(Message{From: 1, To: 0, Tag: cvTagDecisionShareScalar, Body: peer1DecWire})
+
+	// Post-completion: pending == nil and decided == true.
+	svc.mu.Lock()
+	delete(svc.pendingDecisions, decKey)
+	svc.decisionCertificates[decKey] = []byte("decided-cert")
+	svc.mu.Unlock()
+
+	// Peer 1 already replied -> 0 additional replies.
+	svc.handleDecisionShare(Message{From: 1, To: 0, Tag: cvTagDecisionShareScalar, Body: badPeer1DecWire})
+	// Peer 2 late arrival after completion (even with unverified/corrupted share bytes since
+	// VerifyShare is skipped when pending == nil && decided) -> 1 reply total.
+	svc.handleDecisionShare(Message{From: 2, To: 0, Tag: cvTagDecisionShareScalar, Body: badPeer2DecWire})
+	svc.handleDecisionShare(Message{From: 2, To: 0, Tag: cvTagDecisionShareScalar, Body: badPeer2DecWire})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && transport.sentCount(cvTagDecisionShareScalar) < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := transport.sentCount(cvTagDecisionShareScalar); got != 2 {
+		t.Fatalf("handleDecisionShare sent %d replies, want 2 (1 per peer)", got)
+	}
+	svc.mu.Lock()
+	repliedDecPeers := len(svc.decisionShareReplied[decKey])
+	svc.mu.Unlock()
+	if repliedDecPeers != 2 {
+		t.Fatalf("decisionShareReplied count=%d, want 2", repliedDecPeers)
+	}
+
+	// Part 2: handleAggregateShare replies at most once per (key, peer) on duplicates
+	// and when pending == nil after completion.
+	aggregate, leafContext, params, receivers := cvAggregateForShareScalarFixture(t)
+	outputs := make([]*cvScalarShareOutputScalar, 3)
+	for i := range outputs {
+		receiverID := leafContext.NewRoster[i]
+		_, outputs[i], err = cvDecryptAggregateShareScalar(
+			aggregate, leafContext, params, receiverID, i+1,
+			&receivers.encryptionPublicKeys[i], receivers.localEncryptionSecrets[receiverID],
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	localScalarWire, err := cvScalarShareOutputScalarCanonicalBytes(outputs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer1ScalarWire, err := cvScalarShareOutputScalarCanonicalBytes(outputs[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPeer1ScalarWire := append([]byte(nil), peer1ScalarWire...)
+	badPeer1ScalarWire[len(badPeer1ScalarWire)-1] ^= 1
+	peer2ScalarWire, err := cvScalarShareOutputScalarCanonicalBytes(outputs[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPeer2ScalarWire := append([]byte(nil), peer2ScalarWire...)
+	badPeer2ScalarWire[len(badPeer2ScalarWire)-1] ^= 1
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	aggKey := string(aggregate.Digest)
+	recvSvc := &cvAPDBNetworkServiceScalar{
+		ctx: ctx,
+		cfg: cvAPDBNetworkServiceConfigScalar{
+			LocalNode:   leafContext.NewRoster[0],
+			NewRoster:   leafContext.NewRoster,
+			LeafContext: leafContext,
+			Receivers:   receivers,
+			Params:      params,
+		},
+		localScalarOutputs: map[string][]byte{aggKey: localScalarWire},
+		scalarAggregates:   map[string]*cvAggregateScalar{aggKey: aggregate},
+		pendingScalarShares: map[string]*cvPendingScalarSharesScalar{
+			aggKey: {
+				aggregate: aggregate,
+				outputs:   map[int]*cvScalarShareOutputScalar{leafContext.NewRoster[0]: outputs[0]},
+				wires:     map[int][]byte{leafContext.NewRoster[0]: localScalarWire},
+				ready:     make(chan struct{}, 1),
+			},
+		},
+		scalarShareReplied: make(map[string]map[int]struct{}),
+		outbound:           make(chan cvOutboundMessageScalar, 8),
+	}
+
+	// Active pending: peer 1 valid share, followed by duplicates (including mutated) -> 1 reply.
+	recvSvc.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peer1ScalarWire})
+	recvSvc.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peer1ScalarWire})
+	recvSvc.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: badPeer1ScalarWire})
+
+	// Post-completion: pending == nil.
+	recvSvc.mu.Lock()
+	delete(recvSvc.pendingScalarShares, aggKey)
+	recvSvc.mu.Unlock()
+
+	// Peer 1 already replied -> 0 additional replies.
+	recvSvc.handleAggregateShare(Message{From: outputs[1].ReceiverID, Body: peer1ScalarWire})
+	// Peer 2 late arrival when pending == nil -> skips decode and replies once.
+	recvSvc.handleAggregateShare(Message{From: outputs[2].ReceiverID, Body: badPeer2ScalarWire})
+	recvSvc.handleAggregateShare(Message{From: outputs[2].ReceiverID, Body: peer2ScalarWire})
+
+	if got := len(recvSvc.outbound); got != 2 {
+		t.Fatalf("handleAggregateShare queued %d replies, want 2 (1 per peer)", got)
+	}
+	if len(recvSvc.scalarShareReplied[aggKey]) != 2 {
+		t.Fatalf("scalarShareReplied count=%d, want 2", len(recvSvc.scalarShareReplied[aggKey]))
+	}
+}
